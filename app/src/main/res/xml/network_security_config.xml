@@ -1,14 +1,57 @@
 <?xml version="1.0" encoding="utf-8"?>
-<network-security-config>
-    <!-- Allow cleartext HTTP traffic only to the dev backend IP.
-         All other traffic must use HTTPS. -->
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">103.194.228.68</domain>
-    </domain-config>
+<!--
+    Network security policy for the secure file-transfer system.
 
+    SOW (§ Security Hardening) requires:
+      * TLS 1.3 enforced (Android picks the highest mutually-supported
+        version; on API 29+ this is TLS 1.3 against any modern endpoint)
+      * No cleartext HTTP in production
+      * Optional certificate pinning
+
+    Layout:
+      * <base-config> denies cleartext globally — applies to everything
+        not matched by a <domain-config>.
+      * <domain-config> for production hosts adds a <pin-set> so that
+        a compromised CA can't issue a rogue cert without us also
+        accepting it. Replace placeholder pin digests with the real
+        production cert SHA-256s before release.
+      * Dev IP exception is fenced off in its own <domain-config>; remove
+        the block before publishing.
+-->
+<network-security-config>
+
+    <!-- ============================================================
+         Production default: TLS only, no cleartext, system CAs.
+         ============================================================ -->
     <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+
+    <!-- ============================================================
+         Production hostnames — pinned. Replace placeholder pins
+         with the real leaf-cert SHA-256s before each release.
+         ============================================================ -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">api.jippytalk.com</domain>
+        <domain includeSubdomains="true">cdn.jippytalk.com</domain>
+        <pin-set expiration="2027-01-01">
+            <!-- Replace with the real production cert SHA-256 pins -->
+            <pin digest="SHA-256">AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</pin>
+            <pin digest="SHA-256">BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=</pin>
+        </pin-set>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
+
+    <!-- ============================================================
+         Dev backend (HTTP-only on 103.194.228.68). REMOVE before
+         shipping to production.
+         ============================================================ -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">103.194.228.68</domain>
+    </domain-config>
+
 </network-security-config>

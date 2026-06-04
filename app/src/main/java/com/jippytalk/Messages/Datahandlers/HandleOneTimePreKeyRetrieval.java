@@ -7,6 +7,7 @@ import androidx.concurrent.futures.CallbackToFutureAdapter;
 import androidx.work.ListenableWorker;
 
 import com.jippytalk.API;
+import com.jippytalk.Common.ApiLogger;
 import com.jippytalk.TokenRefreshAPI;
 import com.jippytalk.Extras;
 import com.jippytalk.Sessions.SessionCreation;
@@ -50,6 +51,8 @@ public class HandleOneTimePreKeyRetrieval {
         String userId       =   userDetailsRepository.retrieveUserId();
         String jwtToken     =   userDetailsRepository.retrieveJwtToken();
         executorService.execute(() -> {
+            long startTime = ApiLogger.logRequest("POST", API.CONTACT_ONE_TIME_PRE_KEY,
+                    "userId=" + userId + ", contactId=" + contactId, jwtToken);
             try {
                 JSONObject jsonObject  =   new JSONObject();
                 jsonObject.put("userId", userId);
@@ -86,11 +89,15 @@ public class HandleOneTimePreKeyRetrieval {
                     sb.append(line).append("\n");
                 }
 
+                ApiLogger.logResponse("POST", API.CONTACT_ONE_TIME_PRE_KEY, statusCode,
+                        sb.toString(), startTime);
                 handleOneTimePreKeyResponse(sb.toString(), contactId);
 
             } catch (JSONException | MalformedURLException e) {
+                ApiLogger.logError("POST", API.CONTACT_ONE_TIME_PRE_KEY, e.getMessage(), startTime);
                 Log.e(Extras.LOG_MESSAGE," URL Except Unable to retrieve contact one time pre key " + e.getMessage());
             } catch (IOException e) {
+                ApiLogger.logError("POST", API.CONTACT_ONE_TIME_PRE_KEY, e.getMessage(), startTime);
                 Log.e(Extras.LOG_MESSAGE,"Io exception Unable to retrieve contact one time pre key " + e.getMessage());
             }
         });

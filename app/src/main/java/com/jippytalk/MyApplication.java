@@ -188,6 +188,70 @@ public class MyApplication extends Application {
                 }
                 applyTheme(sharedPreferences);
 
+                // 5b. Initialise the Secure File Transfer engine.
+                // - Wires the Signal Protocol engine + WebSocket sender
+                //   so encrypted metadata can be sealed + dispatched.
+                // - Reschedules any uploads / downloads that were in
+                //   flight when the process was last killed.
+                // - Logs root-detection result for security telemetry.
+                try {
+                    com.jippytalk.SecureFileTransfer.SecureFileTransferEngine sftEngine =
+                            com.jippytalk.SecureFileTransfer.SecureFileTransferEngine
+                                    .getInstance(getApplicationContext());
+
+                    // Wire the metadata sealer. Three options the integrator
+                    // can pick between — swap whichever block matches the
+                    // host environment:
+                    //
+                    //   (1) Production (recommended): host app supplies
+                    //       its own MetadataSealer that delegates to its
+                    //       existing Signal Protocol stack.
+                    //         sftEngine.setMetadataSealer(new MyHostSignalSealer(...));
+                    //
+                    //   (2) Bundled Signal: reuse this app's internal
+                    //       libsignal stack (works once the backend's
+                    //       /api/keys/* endpoints are live):
+                    //         com.jippytalk.Encryption.MessageEncryptAndDecrypt sigEng =
+                    //                 com.jippytalk.Encryption.MessageEncryptAndDecrypt
+                    //                         .getInstance(getApplicationContext(),
+                    //                                      appServiceLocator, null);
+                    //         sftEngine.setMetadataSealer(
+                    //                 new com.jippytalk.SecureFileTransfer.Sealer
+                    //                         .SignalMetadataSealer(sigEng));
+                    //
+                    //   (3) Dev / pre-integration (currently active):
+                    //       PassthroughMetadataSealer is auto-installed by
+                    //       the engine — INSECURE, but lets the pipeline
+                    //       run end-to-end without any Signal infrastructure.
+                    //       Replace with (1) or (2) before any production
+                    //       build.
+
+                    if (appServiceLocator != null
+                            && appServiceLocator.getWebSocketConnection() != null) {
+                        com.jippytalk.WebSocketConnection ws =
+                                appServiceLocator.getWebSocketConnection();
+                        sftEngine.setWebSocketSender(
+                                (clientMsgId, recvId, sealed, sigType) ->
+                                        ws.sendSecureFileEvent(
+                                                clientMsgId, recvId, sealed, sigType));
+                    }
+
+                    sftEngine.rescheduleResumableTransfers();
+
+                    // Root-detection telemetry. We log only — the SOW says
+                    // "root detection alert & block", but blocking has UX
+                    // consequences and is best done by the activity that
+                    // exposes the secure-file feature, after asking the
+                    // user.
+                    boolean rooted = com.jippytalk.SecureFileTransfer.Security
+                            .RootDetector.isLikelyRooted(getApplicationContext());
+                    Log.i(Extras.LOG_MESSAGE,
+                            "SFT init: engine wired, rooted-device-likely=" + rooted);
+                } catch (Throwable t) {
+                    Log.e(Extras.LOG_MESSAGE,
+                            "SFT init failed (non-fatal): " + t.getMessage());
+                }
+
                 // 6️⃣ Notify ready
                 isInitialized.postValue(true);
 
@@ -319,6 +383,18 @@ public class MyApplication extends Application {
      * app can start fresh with the new key.
      */
     private volatile boolean dbKeyRegeneratedThisRun = false;
+
+    /**
+     * Returns the same 32-byte SQLCipher passphrase used by the chat
+     * databases, so other modules (e.g. the Secure File Transfer engine)
+     * can open their own SQLCipher files without independently calling
+     * {@link KeyStoreHelper}. Returns {@code null} if the key isn't
+     * available yet — caller should fall back to a no-op or block on
+     * {@link MyApplication}'s init latch.
+     */
+    public byte[] getDatabasePassphrase() {
+        return getOrCreateDatabaseKey();
+    }
 
     private byte[] getOrCreateDatabaseKey() {
         SharedPreferences   prefs       =   getSharedPreferences(SharedPreferenceDetails.SHARED_PREFERENCE_NAME, MODE_PRIVATE);
@@ -687,331 +763,6 @@ public class MyApplication extends Application {
                         "debugExportMessagesDb failed: " + e.getMessage(), e);
             }
         });
-    }
-
-    // ==================================================================
-    //  Media post-upload pipeline (shared between MessagingActivity and
-    //  MediaUploadWorker so both paths produce identical DB state + WS
-    //  messages). The activity calls this from its onUploadComplete
-    //  listener; the worker calls it from its doWork() after the upload
-    //  succeeds. Both produce: thumbnail gen → thumb upload → WS send →
-    //  DB rows updated with local paths + S3 info.
-    // ==================================================================
-
-    /**
-     * Runs the post-upload sequence for a media message that has just finished
-     * uploading to S3 — generates a thumbnail, encrypts+uploads it, sends the
-     * WebSocket `file` message, and persists the S3 key/bucket + local file
-     * path + local thumbnail path onto the DB row.
-     *
-     * Safe to call from any thread. All heavy work happens on an internal
-     * executor so the caller doesn't block. If the WebSocket is disconnected
-     * when this runs, the WS layer queues the send via pendingOutboundSends
-     * and flushes on next reconnect — no explicit retry needed here.
-     *
-     * Preserves every behavior that MessagingActivity.onUploadComplete had:
-     * thumbnail rendering is main-thread-safe, encryption uses per-message
-     * AES-GCM keys on the AttachmentModel, local file and thumbnail paths
-     * go into the dedicated v8 columns so the adapter can load them via
-     * Glide async.
-     */
-    public void performMediaPostUploadPipeline(String messageId, String s3Key,
-                                               String bucket,
-                                               com.jippytalk.Messages.Attachment.Model.AttachmentModel model) {
-        if (messageId == null || model == null) {
-            Log.e(Extras.LOG_MESSAGE, "performMediaPostUploadPipeline: null input — skipping");
-            return;
-        }
-        final long fileSize;
-        long computedSize = 0;
-        if (model.getLocalFilePath() != null) {
-            java.io.File localFile = new java.io.File(model.getLocalFilePath());
-            if (localFile.exists()) computedSize = localFile.length();
-        }
-        fileSize = computedSize;
-
-        executorService.execute(() -> {
-            try {
-                String thumbnailS3Key = "";
-                // Reuse the sender-side local thumbnail if the activity (or a
-                // prior worker run) already generated one. Avoids regenerating
-                // on every retry and keeps sender's chat preview in sync with
-                // what the receiver will decrypt from S3.
-                java.io.File thumbFile = readExistingLocalThumbnail(messageId);
-                if (thumbFile == null) {
-                    thumbFile = com.jippytalk.Messages.Attachment.ThumbnailGenerator
-                            .generateThumbnail(MyApplication.this,
-                                    model.getLocalFilePath(), model.getContentType());
-                    if (thumbFile != null && thumbFile.exists()) {
-                        // Sender's local plaintext thumb — adapter loads via Glide
-                        persistThumbnailPathOnRowInternal(messageId,
-                                thumbFile.getAbsolutePath());
-                    }
-                }
-                if (thumbFile != null && thumbFile.exists()) {
-                    // Upload encrypted thumbnail for the receiver
-                    thumbnailS3Key = uploadThumbnailSyncInternal(thumbFile, model.getName(),
-                            model.getEncryptionKey(), model.getEncryptionIv());
-                    Log.e(Extras.LOG_MESSAGE, "Thumbnail uploaded: " + thumbnailS3Key);
-                }
-                model.setThumbnail(thumbnailS3Key);
-
-                // Send WS file message. If socket is down,
-                // WebSocketConnection.pendingOutboundSends queues it and
-                // flushes on reconnect — survives offline.
-                final String fThumbS3Key = thumbnailS3Key;
-                WebSocketConnection ws = appServiceLocator != null
-                        ? appServiceLocator.getWebSocketConnection() : null;
-                if (ws != null) {
-                    String contactId = model.getMedia() != null
-                            ? "" : "";
-                    // The receiver ID is carried on the model via its caller —
-                    // for the worker/activity we need to read it from the DB
-                    // row since AttachmentModel doesn't own it. The DAO's
-                    // getMessageDetailsFromId gives us the receiver_id column.
-                    String receiverId = readReceiverIdForMessage(messageId);
-                    if (receiverId != null && !receiverId.isEmpty()) {
-                        ws.sendFileMessage(
-                                messageId,
-                                receiverId,
-                                "",   // ciphertext (encryption happens inside sendFileMessage)
-                                "",   // encrypted_s3_url
-                                s3Key,
-                                model.getName(),
-                                fileSize,
-                                model.getContentType(),
-                                model.getContentSubtype(),
-                                model.getCaption(),
-                                model.getWidth(),
-                                model.getHeight(),
-                                model.getDuration(),
-                                model.getThumbnail(),
-                                bucket != null ? bucket : model.getBucket(),
-                                model.getEncryptionKey(),
-                                model.getEncryptionIv()
-                        );
-                    } else {
-                        Log.e(Extras.LOG_MESSAGE,
-                                "performMediaPostUploadPipeline: no receiver_id for "
-                                + messageId + " — WS send skipped");
-                    }
-                } else {
-                    Log.e(Extras.LOG_MESSAGE,
-                            "performMediaPostUploadPipeline: WS not initialized — send deferred");
-                }
-
-                if (model.getLocalFilePath() != null && !model.getLocalFilePath().isEmpty()) {
-                    persistLocalFilePathOnRowInternal(messageId, model.getLocalFilePath());
-                }
-                persistMediaUploadResultOnRowInternal(messageId, s3Key, bucket, fThumbS3Key);
-            } catch (Exception e) {
-                Log.e(Extras.LOG_MESSAGE,
-                        "performMediaPostUploadPipeline failed: " + e.getMessage(), e);
-            }
-        });
-    }
-
-    /** Reads the receiver_id column for a given message id. */
-    private String readReceiverIdForMessage(String messageId) {
-        try {
-            com.jippytalk.Database.MessagesDatabase.MessagesDatabaseDAO dao =
-                    databaseServiceLocator.getMessagesDatabaseDAO();
-            try (android.database.Cursor c = dao.getMessageDetailsFromId(messageId)) {
-                if (c != null && c.moveToFirst()) {
-                    int idx = c.getColumnIndex(
-                            com.jippytalk.Database.MessagesDatabase.MessagesDatabase.RECEIVER_ID);
-                    if (idx >= 0) return c.getString(idx);
-                }
-            }
-        } catch (Exception e) {
-            Log.e(Extras.LOG_MESSAGE, "readReceiverIdForMessage: " + e.getMessage());
-        }
-        return null;
-    }
-
-    /**
-     * Returns the existing local thumbnail file for a message if one has
-     * already been generated (e.g. by the activity's early-thumbnail path).
-     * Returns null if no path is stored OR the file no longer exists.
-     */
-    private java.io.File readExistingLocalThumbnail(String messageId) {
-        try {
-            com.jippytalk.Database.MessagesDatabase.MessagesDatabaseDAO dao =
-                    databaseServiceLocator.getMessagesDatabaseDAO();
-            try (android.database.Cursor c = dao.getMessageDetailsFromId(messageId)) {
-                if (c != null && c.moveToFirst()) {
-                    int idx = c.getColumnIndex(
-                            com.jippytalk.Database.MessagesDatabase.MessagesDatabase
-                                    .LOCAL_THUMBNAIL_PATH);
-                    if (idx >= 0) {
-                        String path = c.getString(idx);
-                        if (path != null && !path.isEmpty()) {
-                            java.io.File f = new java.io.File(path);
-                            if (f.exists() && f.length() > 0) return f;
-                        }
-                    }
-                }
-            }
-        } catch (Exception e) {
-            Log.e(Extras.LOG_MESSAGE, "readExistingLocalThumbnail: " + e.getMessage());
-        }
-        return null;
-    }
-
-    /** Background-thread-safe version of MessagingActivity.persistThumbnailPathOnRow. */
-    private void persistThumbnailPathOnRowInternal(String messageId, String path) {
-        try {
-            databaseServiceLocator.getMessagesDatabaseDAO()
-                    .updateLocalThumbnailPath(messageId, path);
-            Log.e(Extras.LOG_MESSAGE, "persistThumbnailPath: updated " + messageId + " → " + path);
-        } catch (Exception e) {
-            Log.e(Extras.LOG_MESSAGE, "persistThumbnailPath internal: " + e.getMessage());
-        }
-    }
-
-    /** Background-thread-safe version of MessagingActivity.persistLocalFilePathOnRow. */
-    private void persistLocalFilePathOnRowInternal(String messageId, String path) {
-        try {
-            databaseServiceLocator.getMessagesDatabaseDAO()
-                    .updateLocalFilePath(messageId, path);
-            Log.e(Extras.LOG_MESSAGE, "persistLocalFilePath: updated " + messageId + " → " + path);
-        } catch (Exception e) {
-            Log.e(Extras.LOG_MESSAGE, "persistLocalFilePath internal: " + e.getMessage());
-        }
-    }
-
-    /** Background-thread-safe version of MessagingActivity.persistMediaUploadResultOnRow. */
-    private void persistMediaUploadResultOnRowInternal(String messageId, String s3Key,
-                                                       String bucket, String thumbnailS3Key) {
-        try {
-            com.jippytalk.Database.MessagesDatabase.MessagesDatabaseDAO dao =
-                    databaseServiceLocator.getMessagesDatabaseDAO();
-            String bucketName = bucket != null && !bucket.isEmpty()
-                    ? bucket : com.jippytalk.API.S3_BUCKET;
-            String fileUrl = s3Key != null && !s3Key.isEmpty()
-                    ? "https://" + bucketName + ".s3."
-                            + com.jippytalk.API.S3_REGION + ".amazonaws.com/" + s3Key
-                    : "";
-            dao.updateMessageS3Info(messageId, s3Key != null ? s3Key : "", bucketName, fileUrl);
-            if (thumbnailS3Key != null && !thumbnailS3Key.isEmpty()) {
-                String thumbUrl = "https://" + bucketName + ".s3."
-                        + com.jippytalk.API.S3_REGION + ".amazonaws.com/" + thumbnailS3Key;
-                dao.updateRemoteThumbnailUrl(messageId, thumbUrl);
-            }
-            Log.e(Extras.LOG_MESSAGE, "persistMediaUploadResult: " + messageId
-                    + " s3_key=" + s3Key + " thumbKey=" + thumbnailS3Key);
-        } catch (Exception e) {
-            Log.e(Extras.LOG_MESSAGE, "persistMediaUploadResult internal: " + e.getMessage());
-        }
-    }
-
-    /**
-     * Background-thread thumbnail upload — same logic as
-     * MessagingActivity.uploadThumbnailSync but uses the app-level shared
-     * preferences for the JWT token. Returns the S3 key on success, empty on failure.
-     */
-    private String uploadThumbnailSyncInternal(java.io.File thumbFile, String originalName,
-                                               String b64Key, String b64Iv) {
-        java.io.File encThumbFile = null;
-        try {
-            String jwtToken = getSharedPreferences(
-                    com.jippytalk.Managers.SharedPreferenceDetails.SHARED_PREFERENCE_NAME,
-                    MODE_PRIVATE)
-                    .getString(com.jippytalk.Managers.SharedPreferenceDetails.JWT_TOKEN, "");
-            // Thumbnail S3 object name is AES-256-GCM encrypted with this
-            // message's per-message key, so neither the original filename
-            // nor the file type appears in the S3 console. Fresh IV per
-            // call is embedded in the encoded name (content IV cannot be
-            // reused — GCM is insecure under nonce reuse). No extension is
-            // appended; the S3 PUT already uses application/octet-stream
-            // for encrypted payloads, and the receiver reads the real
-            // filename from the Signal-encrypted WebSocket metadata.
-            // Legacy fallback keeps uploads working when no per-message
-            // key is available.
-            String thumbEncName = (b64Key != null && !b64Key.isEmpty())
-                    ? com.jippytalk.Encryption.MessageCryptoHelper
-                        .encryptFilenameForS3(originalName != null ? originalName : "file",
-                                              b64Key)
-                    : null;
-            String thumbName = (thumbEncName != null)
-                    ? thumbEncName
-                    : ("thumb_" + System.currentTimeMillis() + "_"
-                            + (originalName != null ? originalName : "file") + ".png");
-
-            java.io.File uploadFile = thumbFile;
-            if (b64Key != null && !b64Key.isEmpty() && b64Iv != null && !b64Iv.isEmpty()) {
-                encThumbFile = new java.io.File(getCacheDir(),
-                        "enc_thumb_" + System.currentTimeMillis() + ".bin");
-                try (java.io.FileInputStream pin = new java.io.FileInputStream(thumbFile);
-                     java.io.FileOutputStream cout = new java.io.FileOutputStream(encThumbFile)) {
-                    com.jippytalk.Encryption.MessageCryptoHelper.encryptStream(
-                            pin, cout, b64Key, b64Iv);
-                }
-                uploadFile = encThumbFile;
-                Log.e(Extras.LOG_MESSAGE, "Thumbnail encrypted: plaintext=" + thumbFile.length()
-                        + " ciphertext=" + encThumbFile.length());
-            }
-            long uploadSize = uploadFile.length();
-
-            java.net.URL presignUrl = new java.net.URL(com.jippytalk.API.FILES_PRESIGN);
-            java.net.HttpURLConnection conn = (java.net.HttpURLConnection) presignUrl.openConnection();
-            conn.setRequestMethod("POST");
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/json");
-            conn.setRequestProperty("Authorization", "Bearer " + jwtToken);
-            conn.setConnectTimeout(5000);
-            conn.setReadTimeout(10000);
-
-            org.json.JSONObject body = new org.json.JSONObject();
-            body.put("file_name", thumbName);
-            body.put("file_size", uploadSize);
-            try (java.io.OutputStreamWriter w = new java.io.OutputStreamWriter(conn.getOutputStream())) {
-                w.write(body.toString()); w.flush();
-            }
-            int status = conn.getResponseCode();
-            if (status < 200 || status >= 300) { conn.disconnect(); return ""; }
-
-            StringBuilder resp = new StringBuilder();
-            try (java.io.BufferedReader r = new java.io.BufferedReader(
-                    new java.io.InputStreamReader(conn.getInputStream()))) {
-                String line;
-                while ((line = r.readLine()) != null) resp.append(line);
-            }
-            conn.disconnect();
-
-            org.json.JSONObject presignResp = new org.json.JSONObject(resp.toString());
-            String uploadUrl = presignResp.optString("upload_url",
-                    presignResp.optString("presigned_url", ""));
-            String thumbS3Key = presignResp.optString("s3_key", "");
-            if (uploadUrl.isEmpty()) return "";
-
-            java.net.HttpURLConnection s3Conn =
-                    (java.net.HttpURLConnection) new java.net.URL(uploadUrl).openConnection();
-            s3Conn.setRequestMethod("PUT");
-            s3Conn.setDoOutput(true);
-            s3Conn.setRequestProperty("Content-Type",
-                    encThumbFile != null ? "application/octet-stream" : "image/png");
-            s3Conn.setFixedLengthStreamingMode(uploadSize);
-            s3Conn.setConnectTimeout(5000);
-            s3Conn.setReadTimeout(30000);
-            try (java.io.FileInputStream fis = new java.io.FileInputStream(uploadFile);
-                 java.io.OutputStream os = s3Conn.getOutputStream()) {
-                byte[] buf = new byte[8192];
-                int read;
-                while ((read = fis.read(buf)) != -1) os.write(buf, 0, read);
-                os.flush();
-            }
-            int s3Status = s3Conn.getResponseCode();
-            s3Conn.disconnect();
-            return s3Status == 200 ? thumbS3Key : "";
-        } catch (Exception e) {
-            Log.e(Extras.LOG_MESSAGE, "Thumb upload failed (worker path): " + e.getMessage());
-            return "";
-        } finally {
-            if (encThumbFile != null && encThumbFile.exists()) {
-                try { encThumbFile.delete(); } catch (Exception ignored) {}
-            }
-        }
     }
 
     private static void closeDebugPlainDbHandle() {

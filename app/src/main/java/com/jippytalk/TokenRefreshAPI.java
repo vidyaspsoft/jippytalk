@@ -4,6 +4,7 @@ package com.jippytalk;
 import android.util.Log;
 
 import com.jippytalk.API;
+import com.jippytalk.Common.ApiLogger;
 import com.jippytalk.Extras;
 import com.jippytalk.UserDetailsRepository;
 
@@ -34,6 +35,8 @@ public class TokenRefreshAPI {
     public void refreshUserJwtToken(JSONObject jsonObject, TokenRefreshCallBacks tokenRefreshCallBacks) {
         executorService.execute(() -> {
             HttpURLConnection httpsURLConnection = null;
+            long startTime = ApiLogger.logRequest("POST", API.JWT_TOKEN_REFRESH_URL,
+                    jsonObject.toString(), null);
             try {
 
                 URL url = new URL(API.JWT_TOKEN_REFRESH_URL);
@@ -70,14 +73,20 @@ public class TokenRefreshAPI {
                         response.append(line);
                     }
                     reader.close();
+                    ApiLogger.logResponse("POST", API.JWT_TOKEN_REFRESH_URL, statusCode,
+                            response.toString(), startTime);
                     handleUploadAboutResponse(response.toString(), tokenRefreshCallBacks);
                     System.out.println("Server Response: " + response);
                 } else {
+                    ApiLogger.logResponse("POST", API.JWT_TOKEN_REFRESH_URL, statusCode,
+                            null, startTime);
                     System.out.println("No response body");
                 }
             } catch (IOException e) {
+                ApiLogger.logError("POST", API.JWT_TOKEN_REFRESH_URL, e.getMessage(), startTime);
                 Log.e(Extras.LOG_MESSAGE, "IO Exception occurred during refresh token " + e.getMessage(), e);
             } catch (Exception e) {
+                ApiLogger.logError("POST", API.JWT_TOKEN_REFRESH_URL, e.getMessage(), startTime);
                 Log.e(Extras.LOG_MESSAGE, "Exception occurred during refresh token " + e.getMessage());
             } finally {
                 if (httpsURLConnection != null) {

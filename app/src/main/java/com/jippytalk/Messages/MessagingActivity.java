@@ -100,9 +100,7 @@ import com.jippytalk.databinding.SelectedSentMsgBinding;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.jippytalk.Common.AttachmentBottomSheet;
-import com.jippytalk.Messages.Attachment.AttachmentCryptoHelper;
 import com.jippytalk.Messages.Attachment.AttachmentPickerHandler;
-import com.jippytalk.Messages.Attachment.MediaTransferManager;
 import com.jippytalk.Messages.Attachment.Model.AttachmentModel;
 
 
@@ -161,7 +159,9 @@ public class MessagingActivity extends OnlineOfflineDetectorActivity implements
     // ---- Attachment Handler (registered before onCreate for launcher lifecycle) ----
 
     private final AttachmentPickerHandler       attachmentPickerHandler             =   new AttachmentPickerHandler(this);
-    private MediaTransferManager                mediaTransferManager;
+    // Old MediaTransferManager has been removed; the SFT engine is the
+    // single transport. {@link com.jippytalk.SecureFileTransfer.SecureFileTransferEngine}
+    // is fetched on demand via {@code SecureFileTransferEngine.getInstance(this)}.
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -303,9 +303,8 @@ public class MessagingActivity extends OnlineOfflineDetectorActivity implements
         activityMessagingBinding.rvChats.setAdapter(adapter);
         adapter.submitList(new ArrayList<>());
 
-        // Initialize media transfer manager and wire to adapter
-        mediaTransferManager    =   new MediaTransferManager(MessagingActivity.this);
-        mediaTransferManager.setAdapter(adapter);
+        // Media transport is now driven entirely by SecureFileTransferEngine —
+        // see startEngineUpload(...) and triggerAttachmentDownload(...) below.
     }
 
     private void setUpAnimations() {
@@ -493,10 +492,8 @@ public class MessagingActivity extends OnlineOfflineDetectorActivity implements
             // SEEN. The chat is visible so the user has "read" them.
             sendMarkReadForVisibleMessages(messageModalArrayList);
 
-            // Receiver side: auto-download + decrypt encrypted thumbnails so the
-            // adapter can display them locally (Glide can't render encrypted
-            // bytes from a raw URL).
-            autoFetchEncryptedThumbnails(messageModalArrayList);
+            // (Encrypted thumbnail auto-fetch is now handled inside the
+            //  SFT engine — see SecureFileTransferEngine.fetchAndDecryptThumbnailIfPresent.)
 
             // DEBUG: re-export the plaintext mirror so Android Studio's
             // Database Inspector sees the freshly-inserted / updated rows
@@ -1304,107 +1301,6 @@ public class MessagingActivity extends OnlineOfflineDetectorActivity implements
         });
     }
 
-    /**
-     * Encrypts the attachment metadata with Signal Protocol and sends the file message
-     * via the new WebSocket envelope format. Called after a successful S3 upload when
-     * the Signal session is ready.
-     *
-     * @param s3Key     the S3 object key returned by the upload
-     * @param bucket    the S3 bucket name
-     * @param model     the attachment model with all metadata
-     * @param fileSize  the file size in bytes
-     */
-    private void encryptAndSendFileMessage(String s3Key, String bucket, AttachmentModel model, long fileSize) {
-        Log.e(Extras.LOG_MESSAGE, "Encrypting attachment metadata for S3 key: " + s3Key);
-
-        AttachmentCryptoHelper.encryptMetadata(messageEncryptAndDecrypt,
-                contactId, contactDeviceId, model, s3Key, "", fileSize,
-                new AttachmentCryptoHelper.EncryptionResultCallback() {
-                    @Override
-                    public void onEncrypted(String encryptedCiphertext, int signalMessageType) {
-                        Log.e(Extras.LOG_MESSAGE, "Metadata encrypted, sending WebSocket file event");
-                        if (webSocketConnection != null) {
-                            webSocketConnection.sendFileMessage(
-                                    "",         // clientMessageId — TODO: thread through from upload
-                                    contactId,
-                                    encryptedCiphertext,
-                                    "",         // encrypted_s3_url
-                                    s3Key,
-                                    model.getName(),
-                                    fileSize,
-                                    model.getContentType(),
-                                    model.getContentSubtype(),
-                                    model.getCaption(),
-                                    model.getWidth(),
-                                    model.getHeight(),
-                                    model.getDuration(),
-                                    model.getThumbnail(),
-                                    model.getBucket(),
-                                    model.getEncryptionKey(),
-                                    model.getEncryptionIv()
-                            );
-                        }
-                    }
-
-                    @Override
-                    public void onEncryptionFailed(int exceptionStatus) {
-                        Log.e(Extras.LOG_MESSAGE, "Attachment metadata encryption failed, rebuilding session");
-                        KeyBundleFetcher.getInstance(MessagingActivity.this).fetchAndBuildSession(
-                                contactId, contactName, "",
-                                new KeyBundleFetcher.SessionCallback() {
-                                    @Override
-                                    public void onSessionBuilt(String targetUserId, int deviceId) {
-                                        contactDeviceId = deviceId;
-                                        encryptAndSendFileMessage(s3Key, bucket, model, fileSize);
-                                    }
-
-                                    @Override
-                                    public void onFailure(String error) {
-                                        Log.e(Extras.LOG_MESSAGE,
-                                                "Session rebuild failed (" + error
-                                                        + ") — falling back to plaintext metadata");
-                                        sendFilePlaintextFallback(model.getFileTransferId(), s3Key, bucket, model, fileSize);
-                                    }
-                                });
-                    }
-                });
-    }
-
-    /**
-     * Dev-mode fallback: when the recipient has no Signal keys uploaded on the server,
-     * we skip encryption and send the attachment metadata as plain JSON. The backend
-     * still wraps this in a {type: "file"} envelope and forwards it. Remove once the
-     * key bundle endpoint is live for all users.
-     */
-    private void sendFilePlaintextFallback(String localMessageId, String s3Key, String bucket,
-                                           AttachmentModel model, long fileSize) {
-        if (webSocketConnection == null) {
-            Log.e(Extras.LOG_MESSAGE, "Cannot send file fallback — webSocketConnection is null");
-            return;
-        }
-        Log.e(Extras.LOG_MESSAGE, "Sending plaintext file message: " + model.getName()
-                + " clientMsgId=" + localMessageId
-                + " encKey=" + (!model.getEncryptionKey().isEmpty()));
-        webSocketConnection.sendFileMessage(
-                localMessageId,               // client_message_id for DB correlation
-                contactId,
-                "",                           // ciphertext (empty — encryption happens inside sendFileMessage)
-                "",                           // encrypted_s3_url
-                s3Key,
-                model.getName(),
-                fileSize,
-                model.getContentType(),
-                model.getContentSubtype(),
-                model.getCaption(),
-                model.getWidth(),
-                model.getHeight(),
-                model.getDuration(),
-                model.getThumbnail(),
-                bucket != null ? bucket : model.getBucket(),
-                model.getEncryptionKey(),
-                model.getEncryptionIv()
-        );
-    }
 
     private void encryptMessageAndSendToServer(MessageInsertionModel messageInsertionModel) {
         long encryptionStartTime = System.currentTimeMillis();
@@ -2179,141 +2075,33 @@ public class MessagingActivity extends OnlineOfflineDetectorActivity implements
                 }
             });
 
-            // Route upload through WorkManager. The worker rebuilds the
-            // AttachmentModel from the DB row and does the full encrypt →
-            // S3 → thumbnail → WS-send pipeline, surviving the activity
-            // being paused, backgrounded, killed, or the phone rebooting.
-            // Retries with exponential backoff on transient failures.
-            //
-            // Deliberately NOT also calling mediaTransferManager.sendAttachment
-            // here — that would double-upload (the two MediaTransferManager
-            // instances don't share dedup state across process boundaries).
-            enqueueMediaUploadWorker(uniqueMessageId, attachmentModel.getName());
+            // Hand off to the SecureFileTransferEngine — the new SOW pipeline.
+            // The engine copies the file to sent/, generates per-message AES
+            // key + base IV, chunked-encrypts, multipart-uploads to S3,
+            // Signal-encrypts metadata, and pushes the secure_file WS event.
+            // Survives app kill via WorkManager + Keystore-wrapped state.
+            startEngineUpload(uniqueMessageId, attachmentModel);
         });
 
-        // When upload/download completes → encrypt metadata → send WebSocket events
-        mediaTransferManager.setTransferEventListener(new MediaTransferManager.TransferEventListener() {
-            @Override
-            public void onUploadComplete(String messageId, String s3Key, String bucket, AttachmentModel model) {
-                Log.e(Extras.LOG_MESSAGE, "Upload complete for " + messageId + " — generating thumbnail + sending");
-
-                // Compute file size from local copy
-                final long fileSize;
-                long computedSize   =   0;
-                if (model.getLocalFilePath() != null) {
-                    java.io.File localFile = new java.io.File(model.getLocalFilePath());
-                    if (localFile.exists()) computedSize = localFile.length();
-                }
-                fileSize = computedSize;
-
-                // Generate thumbnail and upload to S3 in background, then send the WS message
-                executorService.execute(() -> {
-                    String thumbnailS3Key = "";
-                    // Generate thumbnail for PDFs and images
-                    java.io.File thumbFile = com.jippytalk.Messages.Attachment.ThumbnailGenerator
-                            .generateThumbnail(MessagingActivity.this,
-                                    model.getLocalFilePath(), model.getContentType());
-                    if (thumbFile != null && thumbFile.exists()) {
-                        // Persist local thumbnail path so the sender's own adapter can
-                        // display it (via Glide async) without regenerating on main thread.
-                        // The sender always views the PLAINTEXT thumbnail.
-                        persistThumbnailPathOnRow(messageId, thumbFile.getAbsolutePath());
-                        // Upload thumbnail to S3 via presign for receiver side.
-                        // Pass the same per-message key+iv so the thumbnail bytes
-                        // are AES-256-GCM encrypted before PUT (receiver decrypts).
-                        thumbnailS3Key = uploadThumbnailSync(thumbFile, model.getName(),
-                                model.getEncryptionKey(), model.getEncryptionIv());
-                        Log.e(Extras.LOG_MESSAGE, "Thumbnail uploaded: " + thumbnailS3Key);
-                    }
-                    model.setThumbnail(thumbnailS3Key);
-
-                    // Send WS message on main thread
-                    final long fSize = fileSize;
-                    final String fThumbS3Key = thumbnailS3Key;
-                    runOnUiThread(() -> {
-                        sendFilePlaintextFallback(messageId, s3Key, bucket, model, fSize);
-                        if (model.getLocalFilePath() != null && !model.getLocalFilePath().isEmpty()) {
-                            persistLocalFilePathOnRow(messageId, model.getLocalFilePath());
-                        }
-                        // v8: persist S3_KEY / S3_BUCKET / REMOTE_THUMBNAIL_URL on
-                        // the row so the chat list + DB stay in sync with the
-                        // upload result (no JSON to rewrite).
-                        persistMediaUploadResultOnRow(messageId, s3Key, bucket, fThumbS3Key);
-                    });
-                });
-            }
-
-            @Override
-            public void onUploadFailed(String messageId, String error) {
-                Log.e(Extras.LOG_MESSAGE, "Upload FAILED for " + messageId + ": " + error);
-                // Persist failed status so the retry icon shows across app restarts
-                if (messagesRepository != null) {
-                    messagesRepository.updateMessageAsSyncedWithServer(
-                            messageId,
-                            MessagesManager.MESSAGE_SEND_FAILED,
-                            MessagesManager.NEED_MESSAGE_PUSH,
-                            isSuccess -> Log.e(Extras.LOG_MESSAGE,
-                                    "DB updated as FAILED for " + messageId + " success=" + isSuccess)
-                    );
-                }
-                // Surface user-friendly errors (like "File too large") as a
-                // Toast so the user knows WHY the upload didn't go through,
-                // beyond the red retry icon. Filter for the specific strings
-                // we want to surface — don't Toast every low-level error.
-                if (error != null && (error.contains("File too large")
-                        || error.contains("No internet connection"))) {
-                    final String msg = error;
-                    runOnUiThread(() -> android.widget.Toast.makeText(
-                            MessagingActivity.this, msg,
-                            android.widget.Toast.LENGTH_LONG).show());
-                }
-            }
-
-            @Override
-            public void onDownloadComplete(String messageId, String localFilePath, String fileTransferId) {
-                Log.e(Extras.LOG_MESSAGE, "Download complete for " + messageId + " → " + localFilePath);
-                if (webSocketConnection != null && fileTransferId != null && !fileTransferId.isEmpty()) {
-                    webSocketConnection.sendFileDownloaded(fileTransferId);
-                }
-                // Patch the row's metadata JSON with local_file_path and refresh the adapter
-                persistLocalFilePathOnRow(messageId, localFilePath);
-            }
-        });
-
-        // When user taps cancel/retry/download buttons in the adapter
+        // Adapter UI events (cancel / retry / download / open / retry text)
+        // route through the engine.
         adapter.setMediaTransferClickListener(new MessageAdapter.OnMediaTransferClickListener() {
             @Override
             public void onCancelUpload(String messageId) {
-                // Cancel the WorkManager job. The worker checks isStopped()
-                // and aborts; MediaTransferManager inside the worker also
-                // sees the cancelled state via its AtomicBoolean.
-                try {
-                   WorkManager.getInstance(
-                            MessagingActivity.this.getApplicationContext())
-                            .cancelUniqueWork(com.jippytalk.Messages.Attachment.Upload
-                                    .MediaUploadWorker.uniqueNameForMessage(messageId));
-                } catch (Exception e) {
-                    Log.e(Extras.LOG_MESSAGE, "cancelUpload via WorkManager: "
-                            + e.getMessage());
-                }
-                // Also cancel any in-process upload (belt-and-braces for
-                // legacy rows that may still be mid-upload via the old path)
-                mediaTransferManager.cancelUpload(messageId);
+                com.jippytalk.SecureFileTransfer.SecureFileTransferEngine
+                        .getInstance(MessagingActivity.this)
+                        .cancelTransfer(messageId);
             }
 
             @Override
             public void onRetryUpload(String messageId) {
-                // Re-enqueue with REPLACE policy — any pending worker for
-                // this message is cancelled and a fresh one starts. The
-                // fresh worker reads the DB row and reruns the full
-                // encrypt → S3 → thumbnail → WS pipeline.
-                MessageModal row = null;
-                for (MessageModal m : adapter.getCurrentList()) {
-                    if (messageId.equals(m.getMessageId())) { row = m; break; }
+                com.jippytalk.SecureFileTransfer.SecureFileTransferEngine
+                        .getInstance(MessagingActivity.this)
+                        .enqueueUploadWorker(messageId);
+                if (adapter != null) {
+                    adapter.updateTransferProgress(messageId, 0,
+                            MessageAdapter.TRANSFER_IN_PROGRESS);
                 }
-                String fileNameHint = row != null ? row.getFileName() : "";
-                enqueueMediaUploadWorker(messageId, fileNameHint,
-                        ExistingWorkPolicy.REPLACE);
             }
 
             @Override
@@ -2323,7 +2111,7 @@ public class MessagingActivity extends OnlineOfflineDetectorActivity implements
 
             @Override
             public void onRetryDownload(String messageId) {
-                mediaTransferManager.retryDownload(messageId);
+                triggerAttachmentDownload(messageId);
             }
 
             @Override
@@ -2341,58 +2129,235 @@ public class MessagingActivity extends OnlineOfflineDetectorActivity implements
         });
     }
 
+    // -------------------- SFT engine integration ---------------------
+
+    /**
+     * Hands an outbound attachment off to {@link com.jippytalk.SecureFileTransfer.SecureFileTransferEngine}.
+     * Generates a thumbnail (best-effort), copies the file to sent/, then
+     * starts the SFT pipeline with the given messageId so the chat row and
+     * the SFT row share the same identifier. A per-message progress
+     * listener flips the adapter state and persists the local file path
+     * + status on the messages row.
+     */
+    private void startEngineUpload(String messageId, AttachmentModel attachmentModel) {
+        if (adapter != null) {
+            adapter.updateTransferProgress(messageId, 0,
+                    MessageAdapter.TRANSFER_IN_PROGRESS);
+        }
+        com.jippytalk.SecureFileTransfer.SecureFileTransferEngine engine =
+                com.jippytalk.SecureFileTransfer.SecureFileTransferEngine
+                        .getInstance(MessagingActivity.this);
+
+        com.jippytalk.SecureFileTransfer.TransferProgressListener uploadListener =
+                new com.jippytalk.SecureFileTransfer.TransferProgressListener() {
+            @Override
+            public void onProgress(String mid, long bytes, long total, int percent) {
+                runOnUiThread(() -> {
+                    if (adapter != null) {
+                        adapter.updateTransferProgress(mid, percent,
+                                MessageAdapter.TRANSFER_IN_PROGRESS);
+                    }
+                });
+            }
+            @Override
+            public void onPhaseChanged(String mid, Phase phase, String error) {
+                runOnUiThread(() -> {
+                    if (adapter == null) return;
+                    switch (phase) {
+                        case COMPLETED -> {
+                            adapter.markTransferComplete(mid);
+                            if (messagesRepository != null) {
+                                messagesRepository.updateMessageAsSyncedWithServer(
+                                        mid,
+                                        MessagesManager.MESSAGE_SYNCED_WITH_SERVER,
+                                        MessagesManager.NO_NEED_TO_PUSH_MESSAGE,
+                                        ok -> {});
+                            }
+                            // Listener job done — let the engine release us.
+                            engine.unregisterProgressListener(mid, this);
+                        }
+                        case FAILED -> {
+                            adapter.markTransferFailed(mid);
+                            if (messagesRepository != null) {
+                                messagesRepository.updateMessageAsSyncedWithServer(
+                                        mid,
+                                        MessagesManager.MESSAGE_SEND_FAILED,
+                                        MessagesManager.NEED_MESSAGE_PUSH,
+                                        ok -> {});
+                            }
+                            if (error != null && (error.contains("File too large")
+                                    || error.contains("Insufficient storage"))) {
+                                android.widget.Toast.makeText(
+                                        MessagingActivity.this, error,
+                                        android.widget.Toast.LENGTH_LONG).show();
+                            }
+                            engine.unregisterProgressListener(mid, this);
+                        }
+                        case CANCELLED -> {
+                            adapter.updateTransferProgress(mid, 0,
+                                    MessageAdapter.TRANSFER_CANCELLED);
+                            engine.unregisterProgressListener(mid, this);
+                        }
+                        default -> { /* QUEUED / IN_PROGRESS — already handled */ }
+                    }
+                });
+            }
+        };
+        engine.registerProgressListener(messageId, uploadListener);
+
+        executorService.execute(() -> {
+            try {
+                android.net.Uri pickedUri = android.net.Uri.parse(attachmentModel.getMedia());
+                String fileName  = attachmentModel.getName() != null
+                        ? attachmentModel.getName() : "file";
+                String contentType = attachmentModel.getContentType() != null
+                        ? attachmentModel.getContentType() : "document";
+                String extension = attachmentModel.getContentSubtype() != null
+                        ? attachmentModel.getContentSubtype() : "";
+
+                long fileSize = -1;
+                try (android.database.Cursor c = getContentResolver()
+                        .query(pickedUri, null, null, null, null)) {
+                    if (c != null && c.moveToFirst()) {
+                        int idx = c.getColumnIndex(android.provider.OpenableColumns.SIZE);
+                        if (idx >= 0 && !c.isNull(idx)) fileSize = c.getLong(idx);
+                    }
+                } catch (Exception ignored) {}
+                if (fileSize <= 0) {
+                    try {
+                        fileSize = new java.io.File(pickedUri.getPath()).length();
+                    } catch (Exception ignored) {}
+                }
+                if (fileSize <= 0) {
+                    Log.e(Extras.LOG_MESSAGE,
+                            "startEngineUpload: cannot determine size for " + messageId);
+                    runOnUiThread(() -> {
+                        if (adapter != null) adapter.markTransferFailed(messageId);
+                    });
+                    return;
+                }
+
+                // Pre-generate thumbnail on the same background thread so
+                // (a) the chat row shows a preview right away, and (b) we
+                // can hand the thumb file to the engine for encrypted upload.
+                java.io.File thumbFile = null;
+                try {
+                    thumbFile = com.jippytalk.Messages.Attachment.ThumbnailGenerator
+                            .generateThumbnail(MessagingActivity.this, pickedUri, contentType);
+                    if (thumbFile != null && thumbFile.exists()) {
+                        persistThumbnailPathOnRow(messageId, thumbFile.getAbsolutePath());
+                    }
+                } catch (Throwable ignored) {}
+
+                String localPath = engine.copyPickedFileToSentFolder(
+                        pickedUri, contentType, extension, fileName, fileSize);
+                persistLocalFilePathOnRow(messageId, localPath);
+
+                String mime = guessMimeType(extension, contentType);
+                int chunkSize = com.jippytalk.SecureFileTransfer.Crypto.CryptoConstants
+                        .DEFAULT_CHUNK_SIZE;
+
+                engine.startUpload(messageId, localPath, fileName, mime,
+                        fileSize, chunkSize, contactId, thumbFile);
+            } catch (Throwable t) {
+                Log.e(Extras.LOG_MESSAGE,
+                        "startEngineUpload failed for " + messageId + ": " + t.getMessage());
+                runOnUiThread(() -> {
+                    if (adapter != null) adapter.markTransferFailed(messageId);
+                });
+            }
+        });
+    }
+
+    /** Lightweight extension → MIME mapping; falls back to octet-stream. */
+    private static String guessMimeType(String extension, String contentType) {
+        if (extension == null || extension.isEmpty()) {
+            return "image".equals(contentType) ? "image/jpeg"
+                    : "video".equals(contentType) ? "video/mp4"
+                    : "audio".equals(contentType) ? "audio/mpeg"
+                    : "application/octet-stream";
+        }
+        String ext = extension.toLowerCase(java.util.Locale.ROOT);
+        String mime = android.webkit.MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(ext);
+        return mime != null ? mime : "application/octet-stream";
+    }
+
     /**
      * Looks up a message in the adapter list, parses its media metadata JSON,
      * and kicks off the S3 download. Called when the user taps the download
      * overlay on a received file.
      */
+    /**
+     * Receiver-side: starts (or re-starts) a download for the file message
+     * with the given id. The SFT engine has the metadata + manifest in its
+     * own DB (inserted at receipt by handleIncomingSecureFile), so we just
+     * enqueue the worker — it picks up from the persisted state.
+     */
     private void triggerAttachmentDownload(String messageId) {
-        MessageModal row = null;
-        for (MessageModal m : adapter.getCurrentList()) {
-            if (messageId.equals(m.getMessageId())) { row = m; break; }
+        if (adapter != null) {
+            adapter.updateTransferProgress(messageId, 0,
+                    MessageAdapter.TRANSFER_IN_PROGRESS);
         }
-        if (row == null) {
-            Log.e(Extras.LOG_MESSAGE, "Download: no row for " + messageId);
-            return;
-        }
-        try {
-            // v8: read directly from the model fields populated from columns.
-            String downloadUrl      =   row.getEncryptedS3Url();
-            String s3Key            =   row.getS3Key();
-            String fileName         =   row.getFileName();
-            // Map adapter-side type code back to the bucket folder name
-            int    typeCode         =   row.getMessageType();
-            String contentType      =   typeCode == MessagesManager.IMAGE_MESSAGE ? "image"
-                                      : typeCode == MessagesManager.VIDEO_MESSAGE ? "video"
-                                      : typeCode == MessagesManager.AUDIO_MESSAGE ? "audio"
-                                      : "document";
-            String fileTransferId   =   row.getFileTransferId();
-            // Per-message AES key+iv for decrypting the downloaded ciphertext.
-            // Empty strings mean the file is plaintext (legacy).
-            String encKey           =   row.getEncryptionKey();
-            String encIv            =   row.getEncryptionIv();
+        com.jippytalk.SecureFileTransfer.SecureFileTransferEngine engine =
+                com.jippytalk.SecureFileTransfer.SecureFileTransferEngine
+                        .getInstance(MessagingActivity.this);
 
-            // Backend-provided encrypted_s3_url is preferred. If it's empty (not yet
-            // wired on the server), construct a bucket/region fallback URL from the
-            // s3_key. Remove once backend populates encrypted_s3_url consistently.
-            if ((downloadUrl == null || downloadUrl.isEmpty()) && s3Key != null && !s3Key.isEmpty()) {
-                downloadUrl = "https://" + API.S3_BUCKET + ".s3." + API.S3_REGION
-                        + ".amazonaws.com/" + s3Key;
+        // Bind a progress listener so the chat row reflects the download
+        // state. The engine fires events on its worker thread; we hop to
+        // the UI thread before touching the adapter. The listener
+        // unregisters itself once the transfer reaches a terminal state
+        // so we don't accumulate listeners across retries.
+        com.jippytalk.SecureFileTransfer.TransferProgressListener downloadListener =
+                new com.jippytalk.SecureFileTransfer.TransferProgressListener() {
+            @Override
+            public void onProgress(String mid, long bytes, long total, int percent) {
+                runOnUiThread(() -> {
+                    if (adapter != null) {
+                        adapter.updateTransferProgress(mid, percent,
+                                MessageAdapter.TRANSFER_IN_PROGRESS);
+                    }
+                });
             }
-
-            if (downloadUrl == null || downloadUrl.isEmpty()) {
-                Log.e(Extras.LOG_MESSAGE, "Download: no URL for " + messageId);
-                return;
+            @Override
+            public void onThumbnailReady(String mid, String localThumbnailPath) {
+                // Persist the decrypted thumbnail path so the chat list /
+                // adapter can render the preview via Glide async.
+                persistThumbnailPathOnRow(mid, localThumbnailPath);
             }
+            @Override
+            public void onPhaseChanged(String mid, Phase phase, String error) {
+                runOnUiThread(() -> {
+                    if (adapter == null) return;
+                    switch (phase) {
+                        case COMPLETED -> {
+                            adapter.markTransferComplete(mid);
+                            // Persist final local path so the row's "open"
+                            // affordance has a target.
+                            com.jippytalk.SecureFileTransfer.Storage.TransferStateDao.DownloadRow row =
+                                    engine.getStateDao().findDownloadByMessageId(mid);
+                            if (row != null && row.localDest != null) {
+                                persistLocalFilePathOnRow(mid, row.localDest);
+                            }
+                            engine.unregisterProgressListener(mid, this);
+                        }
+                        case FAILED -> {
+                            adapter.markTransferFailed(mid);
+                            engine.unregisterProgressListener(mid, this);
+                        }
+                        case CANCELLED -> {
+                            adapter.updateTransferProgress(mid, 0,
+                                    MessageAdapter.TRANSFER_CANCELLED);
+                            engine.unregisterProgressListener(mid, this);
+                        }
+                        default -> { /* QUEUED / IN_PROGRESS — already handled */ }
+                    }
+                });
+            }
+        };
+        engine.registerProgressListener(messageId, downloadListener);
 
-            Log.e(Extras.LOG_MESSAGE, "Download starting for " + messageId
-                    + " (" + fileName + ") from " + downloadUrl
-                    + " encrypted=" + (encKey != null && !encKey.isEmpty()));
-            mediaTransferManager.downloadAttachment(messageId, downloadUrl,
-                    fileName, contentType, fileTransferId, encKey, encIv);
-        } catch (Exception e) {
-            Log.e(Extras.LOG_MESSAGE, "Failed to start attachment download: " + e.getMessage());
-        }
+        engine.enqueueDownloadWorker(messageId);
     }
 
     /**
@@ -2432,199 +2397,9 @@ public class MessagingActivity extends OnlineOfflineDetectorActivity implements
         });
     }
 
-    // Tracks thumbnails currently being fetched + decrypted on the receiver side
-    // so we don't re-fetch them on every list refresh.
-    private final java.util.concurrent.ConcurrentHashMap<String, Boolean> fetchingThumbnails =
-            new java.util.concurrent.ConcurrentHashMap<>();
+    // (Encrypted-thumbnail auto-fetch and per-WorkInfo observer registry
+    //  have moved into SecureFileTransferEngine.)
 
-    // Tracks the active WorkInfo observer per messageId so we can detach a
-    // stale observer before attaching a fresh one on retry. Without this, the
-    // old work's CANCELLED transition (from ExistingWorkPolicy.REPLACE) fires
-    // after the new worker is already seeded as IN_PROGRESS and overrides the
-    // row back to FAILED → user sees the retry icon flash right after tapping
-    // retry.
-    private final java.util.HashMap<String,
-            androidx.lifecycle.LiveData<WorkInfo>> uploadWorkLiveData =
-                    new java.util.HashMap<>();
-    private final java.util.HashMap<String,
-            androidx.lifecycle.Observer<WorkInfo>> uploadWorkObservers =
-                    new java.util.HashMap<>();
-
-    /**
-     * Rebuilds the plaintext S3 thumbnail URL from row fields when the stored
-     * REMOTE_THUMBNAIL_URL column doesn't contain a full http URL (e.g. the
-     * sender encrypted only the s3 key, or a legacy row was migrated). Falls
-     * back to API.S3_BUCKET / API.S3_REGION when the row's bucket is empty.
-     */
-    private String buildThumbnailUrlFromRow(MessageModal m) {
-        try {
-            // If the column holds a bare S3 key, promote it to a full URL.
-            String raw = m.getRemoteThumbnailUrl();
-            String bucket = m.getS3Bucket();
-            if (bucket == null || bucket.isEmpty()) bucket = API.S3_BUCKET;
-            if (raw != null && !raw.isEmpty() && !raw.startsWith("http")) {
-                return "https://" + bucket + ".s3." + API.S3_REGION
-                        + ".amazonaws.com/" + raw;
-            }
-        } catch (Exception ignored) {}
-        return null;
-    }
-
-    /**
-     * Receiver-side: scan messages for incoming file rows whose thumbnail bytes
-     * are encrypted on S3 (we have a remote `thumbnail` URL + `encryption_key`
-     * + `encryption_iv` but no `local_thumbnail_path`). For each such row,
-     * download the ciphertext bytes, decrypt locally, save to cache, and
-     * persist the local path so the adapter can display it via Glide async.
-     */
-    private void autoFetchEncryptedThumbnails(java.util.List<MessageModal> messages) {
-        if (messages == null || messages.isEmpty()) return;
-        int scanned = 0, launched = 0;
-        for (MessageModal m : messages) {
-            // Only process incoming file rows
-            if (m.getMessageDirection() != MessagesManager.MESSAGE_INCOMING) continue;
-            int t = m.getMessageType();
-            if (t != MessagesManager.IMAGE_MESSAGE
-                    && t != MessagesManager.VIDEO_MESSAGE
-                    && t != MessagesManager.DOCUMENT_MESSAGE) continue;
-
-            try {
-                // v8: read directly from the model — populateMediaFieldsFromCursor
-                // (or populateMediaFieldsFromJson for legacy rows) has already
-                // populated these fields from the DB columns / JSON blob.
-                String remoteThumbUrl  = m.getRemoteThumbnailUrl();
-                String localThumbPath  = m.getThumbnailUri();
-                String encKey          = m.getEncryptionKey();
-                String encIv           = m.getEncryptionIv();
-                scanned++;
-
-                // Already have a local plaintext copy — nothing to do
-                if (localThumbPath != null && !localThumbPath.isEmpty()
-                        && localThumbPath.startsWith("/")
-                        && new java.io.File(localThumbPath).exists()) continue;
-
-                // If the stored remote URL isn't a full http URL, try to
-                // reconstruct one from s3_key + bucket on the row. Older
-                // sends (and backends that give back only the key) leave
-                // the column as an opaque key like "uploads/.../thumb.png".
-                if (remoteThumbUrl == null || remoteThumbUrl.isEmpty()
-                        || !remoteThumbUrl.startsWith("http")) {
-                    String rebuilt = buildThumbnailUrlFromRow(m);
-                    if (rebuilt != null && rebuilt.startsWith("http")) {
-                        remoteThumbUrl = rebuilt;
-                    } else {
-                        continue;
-                    }
-                }
-                if (encKey == null || encKey.isEmpty() || encIv == null || encIv.isEmpty()) continue;
-
-                final String messageId = m.getMessageId();
-                if (messageId == null || messageId.isEmpty()) continue;
-                // De-dupe in-flight fetches across observer refreshes
-                if (fetchingThumbnails.putIfAbsent(messageId, Boolean.TRUE) != null) continue;
-                launched++;
-
-                final String fThumbUrl = remoteThumbUrl;
-                final String fEncKey   = encKey;
-                final String fEncIv    = encIv;
-
-                executorService.execute(() -> {
-                    java.io.File encTemp = null;
-                    try {
-                        // Download ciphertext to a cache temp file
-                        encTemp = new java.io.File(getCacheDir(),
-                                "enc_dlthumb_" + messageId + "_" + System.currentTimeMillis() + ".bin");
-                        java.net.HttpURLConnection conn =
-                                (java.net.HttpURLConnection) new java.net.URL(fThumbUrl).openConnection();
-                        conn.setRequestMethod("GET");
-                        conn.setConnectTimeout(8000);
-                        conn.setReadTimeout(20000);
-                        conn.connect();
-
-                        int code = conn.getResponseCode();
-                        if (code < 200 || code >= 300) {
-                            Log.e(Extras.LOG_MESSAGE, "Thumb fetch HTTP " + code + " for " + messageId);
-                            conn.disconnect();
-                            return;
-                        }
-
-                        try (java.io.InputStream in = conn.getInputStream();
-                             java.io.FileOutputStream out = new java.io.FileOutputStream(encTemp)) {
-                            byte[] buf = new byte[8192];
-                            int n;
-                            while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
-                        }
-                        conn.disconnect();
-
-                        java.io.File plainThumb = new java.io.File(getCacheDir(),
-                                "thumb_recv_" + messageId + ".png");
-
-                        // Try to AES-GCM decrypt the downloaded bytes with
-                        // the per-message key+iv. If decryption fails with
-                        // BAD_DECRYPT, the bytes on S3 were uploaded by an
-                        // OLDER client build that didn't encrypt thumbnails —
-                        // the file is already plaintext, so just copy it over.
-                        boolean decryptedOk = false;
-                        try (java.io.FileInputStream cin = new java.io.FileInputStream(encTemp);
-                             java.io.FileOutputStream pout = new java.io.FileOutputStream(plainThumb)) {
-                            com.jippytalk.Encryption.MessageCryptoHelper.decryptStream(
-                                    cin, pout, fEncKey, fEncIv);
-                            decryptedOk = true;
-                        } catch (javax.crypto.AEADBadTagException badTag) {
-                            // Legacy / plaintext thumbnail — fall through to copy
-                            Log.e(Extras.LOG_MESSAGE, "Thumb for " + messageId
-                                    + " failed GCM auth → treating as plaintext "
-                                    + "(uploaded by older client build)");
-                        } catch (Exception decryptErr) {
-                            // Same fallback for any other decrypt error — the
-                            // bytes might still be a valid PNG even if our
-                            // key/iv guess is wrong.
-                            Log.e(Extras.LOG_MESSAGE, "Thumb for " + messageId
-                                    + " decrypt error (" + decryptErr.getClass().getSimpleName()
-                                    + ") → treating as plaintext");
-                        }
-
-                        if (!decryptedOk) {
-                            // Copy the raw downloaded bytes directly as the
-                            // "plaintext" thumbnail — if they're a valid image
-                            // Glide will render them; if not, Glide will quietly
-                            // fail and the adapter will show the doc icon.
-                            if (plainThumb.exists()) {
-                                //noinspection ResultOfMethodCallIgnored
-                                plainThumb.delete();
-                            }
-                            try (java.io.FileInputStream cin = new java.io.FileInputStream(encTemp);
-                                 java.io.FileOutputStream pout = new java.io.FileOutputStream(plainThumb)) {
-                                byte[] buf2 = new byte[8192];
-                                int n2;
-                                while ((n2 = cin.read(buf2)) != -1) pout.write(buf2, 0, n2);
-                            }
-                        }
-
-                        Log.e(Extras.LOG_MESSAGE, "Thumb ready for " + messageId
-                                + " → " + plainThumb.getAbsolutePath()
-                                + " (" + plainThumb.length() + " bytes, "
-                                + (decryptedOk ? "decrypted" : "plaintext-fallback") + ")");
-
-                        // Persist the local plaintext thumbnail path on the row
-                        persistThumbnailPathOnRow(messageId, plainThumb.getAbsolutePath());
-                    } catch (Exception e) {
-                        Log.e(Extras.LOG_MESSAGE, "Auto-thumb fetch failed for "
-                                + messageId + ": " + e.getMessage());
-                    } finally {
-                        if (encTemp != null && encTemp.exists()) {
-                            try { encTemp.delete(); } catch (Exception ignored) {}
-                        }
-                        fetchingThumbnails.remove(messageId);
-                    }
-                });
-            } catch (Exception ignored) {}
-        }
-        if (scanned > 0) {
-            Log.e(Extras.LOG_MESSAGE, "autoFetchEncryptedThumbnails: scanned="
-                    + scanned + " launched=" + launched);
-        }
-    }
 
     /**
      * v8: Persists the S3 upload result (s3_key, s3_bucket, remote thumbnail URL)
@@ -2701,326 +2476,6 @@ public class MessagingActivity extends OnlineOfflineDetectorActivity implements
         });
     }
 
-    /**
-     * Opens a downloaded attachment with the system's default viewer for its
-     * MIME type (Intent.ACTION_VIEW via FileProvider for API 24+ compliance).
-     */
-    /**
-     * Enqueues a MediaUploadWorker for the given message. Uses
-     * ExistingWorkPolicy.KEEP by default so enqueues are idempotent —
-     * duplicate enqueues for the same message are silently ignored.
-     * Network-constrained: only runs when a network is connected;
-     * WorkManager re-runs it automatically when connectivity returns.
-     */
-    private void enqueueMediaUploadWorker(String messageId, String fileNameHint) {
-        enqueueMediaUploadWorker(messageId, fileNameHint,
-                ExistingWorkPolicy.KEEP);
-    }
-
-    private void enqueueMediaUploadWorker(String messageId, String fileNameHint,
-                                          ExistingWorkPolicy policy) {
-        Constraints constraints = new Constraints.Builder()
-                .setRequiredNetworkType(NetworkType.CONNECTED)
-                .build();
-
-        OneTimeWorkRequest req = new OneTimeWorkRequest.Builder(
-                com.jippytalk.Messages.Attachment.Upload.MediaUploadWorker.class)
-                .setConstraints(constraints)
-                .setInputData(com.jippytalk.Messages.Attachment.Upload
-                        .MediaUploadWorker.buildInput(messageId, contactId, fileNameHint))
-                .setBackoffCriteria(
-                        BackoffPolicy.EXPONENTIAL,
-                        WorkRequest.MIN_BACKOFF_MILLIS,
-                        java.util.concurrent.TimeUnit.MILLISECONDS)
-                .addTag("media-upload")
-                .addTag("msg:" + messageId)
-                .build();
-
-        try {
-            WorkManager.getInstance(getApplicationContext())
-                    .enqueueUniqueWork(
-                            com.jippytalk.Messages.Attachment.Upload
-                                    .MediaUploadWorker.uniqueNameForMessage(messageId),
-                            policy,
-                            req);
-            Log.e(Extras.LOG_MESSAGE, "enqueueMediaUploadWorker: " + messageId
-                    + " (" + fileNameHint + ") policy=" + policy);
-
-            // Seed the adapter's transfer state immediately so the row shows
-            // the upload spinner (progress overlay / pill) instead of the
-            // retry icon while WorkManager scheduling + the worker cold-start
-            // run. Without this, the row sits at NOT_SYNCED with no transfer
-            // state, which the adapter renders as "failed → retry".
-            if (adapter != null) {
-                adapter.updateTransferProgress(messageId, 0,
-                        MessageAdapter.TRANSFER_IN_PROGRESS);
-            }
-
-            // Observe the WorkInfo for this upload so we can flip the adapter
-            // state to COMPLETED / FAILED as the worker transitions. This also
-            // covers the case where the worker is running in a separate
-            // MediaTransferManager instance (so our activity-level listener
-            // never fires) — WorkInfo is the single source of truth.
-            observeUploadWorkInfo(messageId, req.getId());
-        } catch (Exception e) {
-            Log.e(Extras.LOG_MESSAGE, "enqueueMediaUploadWorker failed: " + e.getMessage());
-        }
-    }
-
-    /**
-     * Observes the given work's LiveData and drives the adapter transfer
-     * state from the WorkInfo state transitions. Running → IN_PROGRESS,
-     * SUCCEEDED → COMPLETED, FAILED/CANCELLED → FAILED. Observer self-removes
-     * once the work reaches a terminal state.
-     */
-    private void observeUploadWorkInfo(String messageId, java.util.UUID workId) {
-        try {
-            // Detach any previous observer for this messageId so the old
-            // work's terminal-state transition (CANCELLED after REPLACE, or
-            // FAILED after the user's first attempt) can't override the
-            // IN_PROGRESS we just seeded for the new worker.
-            detachUploadWorkObserver(messageId);
-
-            final androidx.lifecycle.LiveData<WorkInfo> live =
-                    WorkManager.getInstance(getApplicationContext())
-                            .getWorkInfoByIdLiveData(workId);
-            final Observer<WorkInfo> obs = new Observer<WorkInfo>() {
-                @Override
-                public void onChanged(WorkInfo info) {
-                    if (info == null || adapter == null) return;
-                    switch (info.getState()) {
-                        case ENQUEUED:
-                        case RUNNING:
-                        case BLOCKED:
-                            // Read live percentage published by the worker via
-                            // setProgressAsync. Falls back to 0 (just shows
-                            // the bar at empty) when the worker hasn't
-                            // emitted progress yet.
-                            int pct = 0;
-                            try {
-                                pct = info.getProgress().getInt("percent", 0);
-                            } catch (Throwable ignored) {}
-                            adapter.updateTransferProgress(messageId, pct,
-                                    MessageAdapter.TRANSFER_IN_PROGRESS);
-                            break;
-                        case SUCCEEDED:
-                            adapter.markTransferComplete(messageId);
-                            detachUploadWorkObserver(messageId);
-                            break;
-                        case FAILED:
-                        case CANCELLED:
-                            adapter.markTransferFailed(messageId);
-                            detachUploadWorkObserver(messageId);
-                            break;
-                    }
-                }
-            };
-            uploadWorkLiveData.put(messageId, live);
-            uploadWorkObservers.put(messageId, obs);
-            live.observe(this, obs);
-        } catch (Exception e) {
-            Log.e(Extras.LOG_MESSAGE, "observeUploadWorkInfo: " + e.getMessage());
-        }
-    }
-
-    /**
-     * Detaches and forgets any currently-registered WorkInfo observer for
-     * the given messageId. Safe to call when nothing is registered.
-     */
-    private void detachUploadWorkObserver(String messageId) {
-        androidx.lifecycle.LiveData<WorkInfo> oldLive = uploadWorkLiveData.remove(messageId);
-        Observer<WorkInfo> oldObs = uploadWorkObservers.remove(messageId);
-        if (oldLive != null && oldObs != null) {
-            try { oldLive.removeObserver(oldObs); } catch (Exception ignored) {}
-        }
-    }
-
-    /**
-     * Rebuilds an AttachmentModel from the DB row and retries the upload.
-     * Used when the app was restarted and the in-memory pendingUploads map is
-     * empty. v8: reads media fields from the model (populated from real columns
-     * by populateMediaFieldsFromCursor) — no JSON parsing.
-     */
-    private void rebuildAndRetryUpload(String messageId) {
-        MessageModal row = null;
-        for (MessageModal m : adapter.getCurrentList()) {
-            if (messageId.equals(m.getMessageId())) { row = m; break; }
-        }
-        if (row == null) {
-            Log.e(Extras.LOG_MESSAGE, "Retry: cannot find row for " + messageId);
-            return;
-        }
-        try {
-            String  localPath   =   row.getMediaUri();   // local_file_path or s3_key
-            String  fileName    =   row.getFileName();
-            int     typeCode    =   row.getMessageType();
-            String  contentType =   typeCode == MessagesManager.IMAGE_MESSAGE ? "image"
-                                  : typeCode == MessagesManager.VIDEO_MESSAGE ? "video"
-                                  : typeCode == MessagesManager.AUDIO_MESSAGE ? "audio"
-                                  : "document";
-            String  subtype     =   row.getContentSubtype();
-            String  caption     =   row.getCaption();
-            int     width       =   row.getMediaWidth();
-            int     height      =   row.getMediaHeight();
-            long    duration    =   row.getMediaDuration();
-            String  encKey      =   row.getEncryptionKey();
-            String  encIv       =   row.getEncryptionIv();
-
-            if (localPath == null || localPath.isEmpty()
-                    || !localPath.startsWith("/")
-                    || !new java.io.File(localPath).exists()) {
-                Log.e(Extras.LOG_MESSAGE, "Retry: local file missing at " + localPath);
-                android.widget.Toast.makeText(this, "File not found, cannot retry",
-                        android.widget.Toast.LENGTH_SHORT).show();
-                return;
-            }
-
-            AttachmentModel model = new AttachmentModel(
-                    android.net.Uri.fromFile(new java.io.File(localPath)).toString(),
-                    "", contentType, subtype, caption,
-                    height, width, duration, "", "", fileName
-            );
-            model.setLocalFilePath(localPath);
-            // Re-attach the SAME per-message AES key+iv so the retried upload
-            // produces ciphertext that the receiver can still decrypt with the
-            // key+iv that will accompany the WS payload.
-            model.setEncryptionKey(encKey);
-            model.setEncryptionIv(encIv);
-
-            Log.e(Extras.LOG_MESSAGE, "Retry: rebuilt model from DB for " + messageId
-                    + " localPath=" + localPath);
-            mediaTransferManager.retryUploadWithModel(messageId, model);
-
-        } catch (Exception e) {
-            Log.e(Extras.LOG_MESSAGE, "Retry: failed to rebuild model: " + e.getMessage());
-        }
-    }
-
-    /**
-     * Synchronously uploads a thumbnail file to S3 via presign.
-     * Runs on a background thread. Returns the S3 key on success, empty string on failure.
-     */
-    /**
-     * Synchronously uploads a thumbnail file to S3 via presign. If b64Key + b64Iv
-     * are non-empty, the bytes are AES-256-GCM encrypted before PUT — the receiver
-     * decrypts using the same key+iv from the WS payload. Pass empty strings to
-     * upload plaintext (legacy path).
-     */
-    private String uploadThumbnailSync(java.io.File thumbFile, String originalName,
-                                       String b64Key, String b64Iv) {
-        java.io.File encThumbFile = null;
-        try {
-            String jwtToken = sharedPreferences.getString(
-                    com.jippytalk.Managers.SharedPreferenceDetails.JWT_TOKEN, "");
-            // Thumbnail S3 object name is AES-256-GCM encrypted with this
-            // message's per-message key, so neither the original filename
-            // nor the file type appears in the S3 console. Fresh IV per
-            // call is embedded in the encoded name (content IV cannot be
-            // reused — GCM is insecure under nonce reuse). No extension is
-            // appended; the S3 PUT already uses application/octet-stream
-            // for encrypted payloads, and the receiver reads the real
-            // filename from the Signal-encrypted WebSocket metadata.
-            // Legacy fallback keeps uploads working when no per-message
-            // key is available.
-            String thumbEncName = (b64Key != null && !b64Key.isEmpty())
-                    ? com.jippytalk.Encryption.MessageCryptoHelper
-                        .encryptFilenameForS3(originalName != null ? originalName : "file",
-                                              b64Key)
-                    : null;
-            String thumbName = (thumbEncName != null)
-                    ? thumbEncName
-                    : ("thumb_" + System.currentTimeMillis() + "_"
-                            + (originalName != null ? originalName : "file") + ".png");
-
-            // Encrypt thumbnail bytes to a temp cache file if encryption keys
-            // are present. Sender's local plaintext thumbnail is preserved.
-            java.io.File uploadFile = thumbFile;
-            if (b64Key != null && !b64Key.isEmpty() && b64Iv != null && !b64Iv.isEmpty()) {
-                encThumbFile = new java.io.File(getCacheDir(),
-                        "enc_thumb_" + System.currentTimeMillis() + ".bin");
-                try (java.io.FileInputStream pin = new java.io.FileInputStream(thumbFile);
-                     java.io.FileOutputStream cout = new java.io.FileOutputStream(encThumbFile)) {
-                    com.jippytalk.Encryption.MessageCryptoHelper.encryptStream(
-                            pin, cout, b64Key, b64Iv);
-                }
-                uploadFile = encThumbFile;
-                Log.e(Extras.LOG_MESSAGE, "Thumbnail encrypted: plaintext=" + thumbFile.length()
-                        + " ciphertext=" + encThumbFile.length());
-            }
-
-            long uploadSize = uploadFile.length();
-
-            java.net.URL presignUrl = new java.net.URL(API.FILES_PRESIGN);
-            java.net.HttpURLConnection conn = (java.net.HttpURLConnection) presignUrl.openConnection();
-            conn.setRequestMethod("POST");
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/json");
-            conn.setRequestProperty("Authorization", "Bearer " + jwtToken);
-            conn.setConnectTimeout(5000);
-            conn.setReadTimeout(10000);
-
-            org.json.JSONObject body = new org.json.JSONObject();
-            body.put("file_name", thumbName);
-            body.put("file_size", uploadSize);
-            try (java.io.OutputStreamWriter w = new java.io.OutputStreamWriter(conn.getOutputStream())) {
-                w.write(body.toString());
-                w.flush();
-            }
-
-            int status = conn.getResponseCode();
-            if (status < 200 || status >= 300) {
-                Log.e(Extras.LOG_MESSAGE, "Thumb presign failed: " + status);
-                conn.disconnect();
-                return "";
-            }
-
-            StringBuilder resp = new StringBuilder();
-            try (java.io.BufferedReader r = new java.io.BufferedReader(
-                    new java.io.InputStreamReader(conn.getInputStream()))) {
-                String line;
-                while ((line = r.readLine()) != null) resp.append(line);
-            }
-            conn.disconnect();
-
-            org.json.JSONObject presignResp = new org.json.JSONObject(resp.toString());
-            String uploadUrl = presignResp.optString("upload_url",
-                    presignResp.optString("presigned_url", ""));
-            String thumbS3Key = presignResp.optString("s3_key", "");
-
-            if (uploadUrl.isEmpty()) return "";
-
-            java.net.HttpURLConnection s3Conn =
-                    (java.net.HttpURLConnection) new java.net.URL(uploadUrl).openConnection();
-            s3Conn.setRequestMethod("PUT");
-            s3Conn.setDoOutput(true);
-            // Encrypted blobs are opaque — use octet-stream
-            s3Conn.setRequestProperty("Content-Type",
-                    encThumbFile != null ? "application/octet-stream" : "image/png");
-            s3Conn.setFixedLengthStreamingMode(uploadSize);
-            s3Conn.setConnectTimeout(5000);
-            s3Conn.setReadTimeout(30000);
-
-            try (java.io.FileInputStream fis = new java.io.FileInputStream(uploadFile);
-                 java.io.OutputStream os = s3Conn.getOutputStream()) {
-                byte[] buf = new byte[8192];
-                int read;
-                while ((read = fis.read(buf)) != -1) os.write(buf, 0, read);
-                os.flush();
-            }
-
-            int s3Status = s3Conn.getResponseCode();
-            s3Conn.disconnect();
-            return s3Status == 200 ? thumbS3Key : "";
-
-        } catch (Exception e) {
-            Log.e(Extras.LOG_MESSAGE, "Thumb upload failed: " + e.getMessage());
-            return "";
-        } finally {
-            if (encThumbFile != null && encThumbFile.exists()) {
-                try { encThumbFile.delete(); } catch (Exception ignored) {}
-            }
-        }
-    }
 
     private void openFileWithSystemViewer(String localFilePath) {
         try {
@@ -3072,8 +2527,7 @@ public class MessagingActivity extends OnlineOfflineDetectorActivity implements
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        if (mediaTransferManager != null) {
-            mediaTransferManager.cancelAll();
-        }
+        // Active SFT transfers continue running in their WorkManager
+        // workers — they survive activity destruction by design.
     }
 }

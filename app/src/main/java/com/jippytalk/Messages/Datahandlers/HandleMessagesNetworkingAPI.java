@@ -7,6 +7,7 @@ import androidx.lifecycle.LiveData;
 import androidx.lifecycle.MutableLiveData;
 
 import com.jippytalk.API;
+import com.jippytalk.Common.ApiLogger;
 import com.jippytalk.Common.SingleLiveEvent;
 import com.jippytalk.Extras;
 
@@ -49,6 +50,7 @@ public class HandleMessagesNetworkingAPI {
 
         executorService.execute(() -> {
 
+            long startTime = ApiLogger.logRequest("POST", API.GET_USER_STATUS, "user_id=" + contactId, null);
             try {
 
                 String data  = URLEncoder.encode("user_id", "UTF-8") + "=" + URLEncoder.encode(contactId, "UTF-8");
@@ -69,9 +71,12 @@ public class HandleMessagesNetworkingAPI {
 
                     sb.append(line).append("\n");
                 }
+                ApiLogger.logResponse("POST", API.GET_USER_STATUS,
+                        httpsURLConnection.getResponseCode(), sb.toString(), startTime);
                 handleGetUserStatusResponse(sb.toString(), contactId);
             }
             catch (IOException e) {
+                ApiLogger.logError("POST", API.GET_USER_STATUS, e.getMessage(), startTime);
                 Log.e(Extras.LOG_MESSAGE,"unable to get user account status "+e.getMessage());
                 contactBusyStatus.postValue(-1);
             }
@@ -109,6 +114,8 @@ public class HandleMessagesNetworkingAPI {
     {
         executorService.execute(() -> {
 
+            long startTime = ApiLogger.logRequest("POST", API.GET_LAST_VISIT_TIMESTAMP,
+                    jsonObject.toString(), jwtToken);
             try {
 
 //                String data  = URLEncoder.encode("requester_id", "UTF-8") + "=" + URLEncoder.encode(userId, "UTF-8");
@@ -132,9 +139,12 @@ public class HandleMessagesNetworkingAPI {
                         sb.append(line).append("\n");
                     }
                 }
+                ApiLogger.logResponse("POST", API.GET_LAST_VISIT_TIMESTAMP,
+                        httpsURLConnection.getResponseCode(), sb.toString(), startTime);
                 handleGetLastVisitTimestampResponse(sb.toString());
 
             } catch (IOException e) {
+                ApiLogger.logError("POST", API.GET_LAST_VISIT_TIMESTAMP, e.getMessage(), startTime);
                 Log.e(Extras.LOG_MESSAGE,"unable to get contact last visit timestamp "+e.getMessage());
             }
         });

@@ -8,6 +8,7 @@ package com.jippytalk.Encryption;
 import android.util.Log;
 
 import com.jippytalk.API;
+import com.jippytalk.Common.ApiLogger;
 import com.jippytalk.Database.ContactsDatabase.Repository.ContactsRepository;
 import com.jippytalk.Extras;
 import com.jippytalk.TokenRefreshAPI;
@@ -76,6 +77,8 @@ public class DecryptionFailScenario {
         String  jwtToken    =   userDetailsRepository.retrieveJwtToken();
 
         executorService.execute(() -> {
+            long startTime = ApiLogger.logRequest("POST", API.CONTACT_ONE_TIME_PRE_KEY,
+                    "userId=" + userId + ", contactId=" + contactId, jwtToken);
             try {
                 JSONObject  jsonObject  =   new JSONObject();
                 jsonObject.put("userId", userId);
@@ -113,10 +116,13 @@ public class DecryptionFailScenario {
                     sb.append(line).append("\n");
                 }
 
+                ApiLogger.logResponse("POST", API.CONTACT_ONE_TIME_PRE_KEY, statusCode,
+                        sb.toString(), startTime);
                 handleKeysResponse(sb.toString(), contactId, callback);
 
             }
             catch (Exception e) {
+                ApiLogger.logError("POST", API.CONTACT_ONE_TIME_PRE_KEY, e.getMessage(), startTime);
                 Log.e(Extras.LOG_MESSAGE, "Failed to retrieve contact keys on change " + e.getMessage());
                 if (callback != null) {
                     callback.onResult(false);

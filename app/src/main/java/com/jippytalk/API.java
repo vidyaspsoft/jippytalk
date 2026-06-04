@@ -33,6 +33,29 @@ public class API {
     public static final String  FILES_PRESIGN       =   BASE_URL + "api/files/presign";
     public static final String  FILES_DOWNLOADED    =   BASE_URL + "api/files/";        // append {fileTransferId}/downloaded
 
+    // ---- Secure File Transfer (S3 Multipart, per SOW) ----------------------
+    // Each endpoint maps to one S3 multipart operation. The backend never
+    // sees AES keys, IVs, or plaintext metadata — the app only exchanges
+    // the multipart upload-id and a list of presigned PUT URLs.
+
+    /** POST — start a multipart upload, get an upload_id + array of presigned PUT URLs. */
+    public static final String  SFT_MULTIPART_INITIATE   =   BASE_URL + "api/files/multipart/initiate";
+
+    /** POST — finalise the multipart upload after every part PUT completes. */
+    public static final String  SFT_MULTIPART_COMPLETE   =   BASE_URL + "api/files/multipart/complete";
+
+    /** POST — cancel an in-flight multipart upload (S3 AbortMultipartUpload). */
+    public static final String  SFT_MULTIPART_ABORT      =   BASE_URL + "api/files/multipart/abort";
+
+    /** GET — list ETags for parts already uploaded (used on resume after app kill). */
+    public static final String  SFT_MULTIPART_PARTS      =   BASE_URL + "api/files/multipart/";   // append {uploadId}/parts
+
+    /** POST — request a presigned GET URL for a single chunk on the receiver side. */
+    public static final String  SFT_MULTIPART_DOWNLOAD   =   BASE_URL + "api/files/multipart/download";
+
+    /** DELETE — server-side cleanup once both parties have completed transfer. */
+    public static final String  SFT_FILE_DELETE          =   BASE_URL + "api/files/";             // append {fileId}
+
     // ---- Rooms & Messages ----
 
     public static final String  GET_ROOMS           =   BASE_URL + "api/rooms";

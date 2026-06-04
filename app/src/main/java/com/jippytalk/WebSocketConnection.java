@@ -608,6 +608,14 @@ public class WebSocketConnection {
                         Log.e(Extras.LOG_SOCKET_RECV, "[FILE_DELETED] id=" + fileTransferId + " status=" + status);
                     }
                 }
+                case "secure_file" -> {
+                    // Secure File Transfer: Signal-encrypted metadata blob.
+                    // Hand off to the SFT engine which decrypts the metadata
+                    // and schedules the download worker.
+                    if (payload != null) {
+                        handleIncomingSecureFile(payload);
+                    }
+                }
                 case "typing" -> {
                     if (payload != null) {
                         String  typerId     =   payload.optString("typer_id", "");
@@ -1199,213 +1207,208 @@ public class WebSocketConnection {
         }
     }
 
+
     /**
-     * Sends a file message after the upload to S3 has completed.
+     * Pushes a Secure File Transfer (SFT) metadata blob to the recipient.
+     * The blob is opaque to the server — already Signal-encrypted by
+     * {@link com.jippytalk.SecureFileTransfer.Metadata.MetadataSignalCodec}.
      *
-     *   {
-     *     "type": "file",
-     *     "payload": {
-     *       "receiver_id", "message_type": "file",
-     *       "s3_key", "encrypted_s3_url", "file_name",
-     *       "content_type", "content_subtype", "caption",
-     *       "width", "height", "duration", "thumbnail", "bucket",
-     *       "ciphertext"
-     *     }
+     * <pre>
+     * {
+     *   "type": "secure_file",
+     *   "payload": {
+     *     "client_message_id": "<UUID>",
+     *     "receiver_id":       "<recipient user UUID>",
+     *     "sealed_metadata":   "<Base64 Signal CiphertextMessage>",
+     *     "signal_msg_type":   2 | 3
      *   }
+     * }
+     * </pre>
      *
-     * Note: file_size is intentionally omitted for now — backend will populate it
-     * on its side once the field is wired up. Once live, add it back here.
-     *
-     * The ciphertext field carries the Signal-encrypted metadata once E2E is turned
-     * back on. While encryption is disabled, it's sent empty.
+     * <p>Returns true if the message was either sent or queued for the
+     * next reconnect via {@link #pendingOutboundSends}; false only on
+     * unrecoverable WebSocket-layer error.
      */
-    public void sendFileMessage(String clientMessageId, String receiverId,
-                                String ciphertext, String encryptedS3Url,
-                                String s3Key, String fileName, long fileSize,
-                                String contentType, String contentSubtype, String caption,
-                                int width, int height, long duration,
-                                String thumbnail, String bucket,
-                                String preGeneratedKey, String preGeneratedIv) {
+    public boolean sendSecureFileEvent(String clientMessageId,
+                                       String receiverId,
+                                       String sealedMetadataB64,
+                                       int signalMessageType) {
         if (webSocketClient == null || !webSocketClient.isOpen()) {
-            Log.e(Extras.LOG_SOCKET_SEND, "[PENDING] WebSocket not open, queueing file send for " + fileName);
-            pendingOutboundSends.offer(() -> sendFileMessage(
-                    clientMessageId, receiverId, ciphertext, encryptedS3Url, s3Key, fileName,
-                    fileSize, contentType, contentSubtype, caption,
-                    width, height, duration, thumbnail, bucket,
-                    preGeneratedKey, preGeneratedIv));
+            Log.e(Extras.LOG_SOCKET_SEND,
+                    "[PENDING] WebSocket not open, queueing secure_file for "
+                            + clientMessageId);
+            pendingOutboundSends.offer(() -> sendSecureFileEvent(
+                    clientMessageId, receiverId, sealedMetadataB64, signalMessageType));
             ensureConnected();
-            return;
+            return true; // queued — will flush on reconnect
         }
 
         try {
-            // Encrypt ONLY the caption text — all file metadata fields are
-            // separate top-level keys. Receiver decrypts ciphertext for caption only.
-            String  captionText =   caption != null ? caption : "";
-            com.jippytalk.Encryption.MessageCryptoHelper.EncryptionResult encrypted =
-                    !captionText.isEmpty()
-                    ? com.jippytalk.Encryption.MessageCryptoHelper.encrypt(captionText)
-                    : null;
+            JSONObject payload = new JSONObject();
+            payload.put("client_message_id",    clientMessageId);
+            payload.put("receiver_id",          receiverId);
+            payload.put("sealed_metadata",      sealedMetadataB64);
+            payload.put("signal_msg_type",      signalMessageType);
 
-            JSONObject  payload     =   new JSONObject();
-            payload.put("client_message_id", clientMessageId != null ? clientMessageId : "");
-            payload.put("receiver_id", receiverId);
-            payload.put("message_type", "file");
-
-            // Build S3 URLs from keys
-            String  bucketName  =   bucket != null && !bucket.isEmpty() ? bucket : API.S3_BUCKET;
-            String  s3BaseUrl   =   "https://" + bucketName + ".s3." + API.S3_REGION + ".amazonaws.com/";
-            String  fileUrl     =   s3Key != null && !s3Key.isEmpty() ? s3BaseUrl + s3Key : "";
-            String  thumbUrl    =   thumbnail != null && !thumbnail.isEmpty() ? s3BaseUrl + thumbnail : "";
-
-            // ONE key + ONE IV per message — REUSED from the upload pipeline so
-            // the same key that encrypted the file/thumbnail bytes is shipped
-            // alongside their URLs. Falls back to fresh keys for legacy callers
-            // that don't pre-generate (e.g. retries before encryption rollout).
-            String  b64Key;
-            String  b64Iv;
-            if (preGeneratedKey != null && !preGeneratedKey.isEmpty()
-                    && preGeneratedIv != null && !preGeneratedIv.isEmpty()) {
-                b64Key = preGeneratedKey;
-                b64Iv  = preGeneratedIv;
-            } else {
-                com.jippytalk.Encryption.MessageCryptoHelper.EncryptionResult keyPair =
-                        com.jippytalk.Encryption.MessageCryptoHelper.generateKeyIv();
-                b64Key  =   keyPair != null ? keyPair.key : "";
-                b64Iv   =   keyPair != null ? keyPair.iv : "";
-            }
-
-            // Encrypt caption, file URL, thumbnail URL, AND filename with the
-            // same per-message key. The filename uses the dedicated helper
-            // ({@code encryptFilenameForS3}) which generates a fresh IV and
-            // embeds it in the output — reusing the content IV would break
-            // AES-GCM (nonce reuse across different plaintexts).
-            String encCaption   =   !captionText.isEmpty()
-                    ? encryptWithKeyIv(captionText, b64Key, b64Iv) : "";
-            String encFileUrl   =   !fileUrl.isEmpty()
-                    ? encryptWithKeyIv(fileUrl, b64Key, b64Iv) : "";
-            String encThumbUrl  =   !thumbUrl.isEmpty()
-                    ? encryptWithKeyIv(thumbUrl, b64Key, b64Iv) : "";
-            String encFileName  =   (fileName != null && !fileName.isEmpty()
-                                     && b64Key != null && !b64Key.isEmpty())
-                    ? com.jippytalk.Encryption.MessageCryptoHelper
-                        .encryptFilenameForS3(fileName, b64Key)
-                    : null;
-            // bucket + region use the same helper (generic short-string
-            // AES-GCM with fresh IV embedded). NOT encryptWithKeyIv —
-            // reusing the content IV across many short fields is insecure
-            // under AES-GCM, and region is a highly predictable plaintext
-            // (short list of AWS regions), which would weaken the other
-            // fields via cross-field XOR attacks. Each field here gets its
-            // own fresh IV.
-            String encBucket    =   (bucketName != null && !bucketName.isEmpty()
-                                     && b64Key != null && !b64Key.isEmpty())
-                    ? com.jippytalk.Encryption.MessageCryptoHelper
-                        .encryptFilenameForS3(bucketName, b64Key)
-                    : null;
-            String encRegion    =   (b64Key != null && !b64Key.isEmpty())
-                    ? com.jippytalk.Encryption.MessageCryptoHelper
-                        .encryptFilenameForS3(API.S3_REGION, b64Key)
-                    : null;
-
-            payload.put("encryption_key", b64Key);
-            payload.put("encryption_iv", b64Iv);
-
-            // Encrypted fields
-            payload.put("ciphertext", encCaption);
-            payload.put("encrypted_s3_url", encFileUrl);
-            payload.put("thumbnail", encThumbUrl);
-
-            // file_name is now the AES-GCM ciphertext of the original name
-            // (same string we could use as the S3 object key, self-contained
-            // with its IV). Receiver decrypts via
-            // MessageCryptoHelper.decryptFilenameFromS3Name. Legacy fallback
-            // sends plaintext only when encryption is unavailable for this
-            // message (no per-message key).
-            payload.put("file_name",
-                    encFileName != null ? encFileName
-                            : (fileName != null ? fileName : ""));
-            payload.put("s3_key", s3Key != null ? s3Key : "");
-            payload.put("file_size", fileSize);
-            payload.put("content_type", contentType != null ? contentType : "");
-            payload.put("content_subtype", contentSubtype != null ? contentSubtype : "");
-            // caption is already encrypted into `ciphertext` above — do NOT
-            // duplicate it in plaintext here.
-            payload.put("width", width);
-            payload.put("height", height);
-            payload.put("duration", duration);
-            // bucket + region encrypted above. Fallback to plaintext only
-            // when no per-message key is available (legacy path).
-            payload.put("bucket",
-                    encBucket != null ? encBucket : (bucketName != null ? bucketName : ""));
-            payload.put("region",
-                    encRegion != null ? encRegion : API.S3_REGION);
-
-            JSONObject  envelope    =   new JSONObject();
-            envelope.put("type", "file");
+            JSONObject envelope = new JSONObject();
+            envelope.put("type",    "secure_file");
             envelope.put("payload", payload);
 
-            String  jsonString      =   envelope.toString();
+            String jsonString = envelope.toString();
 
-            Log.e(Extras.LOG_SOCKET_SEND, "════════════════════ SEND file (encrypted) ═══════════");
+            Log.e(Extras.LOG_SOCKET_SEND, "══════════════ SEND secure_file ══════════════");
             Log.e(Extras.LOG_SOCKET_SEND, "ClientMsgId : " + clientMessageId);
             Log.e(Extras.LOG_SOCKET_SEND, "ReceiverId  : " + receiverId);
-            Log.e(Extras.LOG_SOCKET_SEND, "FileName    : " + fileName);
-            Log.e(Extras.LOG_SOCKET_SEND, "FileSize    : " + fileSize);
-            Log.e(Extras.LOG_SOCKET_SEND, "ContentType : " + contentType + "/" + contentSubtype);
-            Log.e(Extras.LOG_SOCKET_SEND, "S3Key       : " + s3Key);
-            Log.e(Extras.LOG_SOCKET_SEND, "Thumbnail   : " + (thumbnail != null && !thumbnail.isEmpty() ? "YES" : "NONE"));
-            Log.e(Extras.LOG_SOCKET_SEND, "Dimensions  : " + width + "x" + height);
-            Log.e(Extras.LOG_SOCKET_SEND, "Duration    : " + duration);
-            Log.e(Extras.LOG_SOCKET_SEND, "Encrypted   : " + (encrypted != null ? "YES" : "NO"));
-            Log.e(Extras.LOG_SOCKET_SEND, "Raw JSON    : " + jsonString);
-            Log.e(Extras.LOG_SOCKET_SEND, "═══════════════════════════════════════════════════════");
+            Log.e(Extras.LOG_SOCKET_SEND, "SealedB64Len: " + sealedMetadataB64.length());
+            Log.e(Extras.LOG_SOCKET_SEND, "SignalType  : " + signalMessageType);
+            Log.e(Extras.LOG_SOCKET_SEND, "═══════════════════════════════════════════════");
 
             webSocketClient.send(jsonString);
-
-            Log.e(Extras.LOG_SOCKET_SEND, "[OK] file message sent: " + fileName);
+            return true;
 
         } catch (JSONException e) {
-            Log.e(Extras.LOG_SOCKET_SEND, "[ERROR] Failed to build file message JSON: " + e.getMessage());
+            Log.e(Extras.LOG_SOCKET_SEND, "[ERROR] secure_file JSON build: " + e.getMessage());
+            return false;
         }
     }
 
     /**
-     * Notifies the server that a received file has been downloaded.
-     *   { "type": "file_downloaded", "payload": { file_transfer_id } }
-     *
-     * Triggers the server to delete the file from S3.
-     *
-     * @param fileTransferId the server's file transfer ID for the downloaded file
+     * Receiver-side handler for {@code secure_file} events. Hands the
+     * sealed blob to the engine's pluggable {@link
+     * com.jippytalk.SecureFileTransfer.MetadataSealer} (Signal Protocol,
+     * passthrough, or whatever the integrator wired in) for decryption,
+     * then inserts a row in the chat {@code messages} table and schedules
+     * the download worker.
      */
-    public void sendFileDownloaded(String fileTransferId) {
-        if (webSocketClient == null || !webSocketClient.isOpen()) {
-            Log.e(Extras.LOG_SOCKET_SEND, "[FAIL] WebSocket not open, cannot send file_downloaded");
-            return;
-        }
-
+    private void handleIncomingSecureFile(JSONObject payload) {
         try {
-            JSONObject  payload     =   new JSONObject();
-            payload.put("file_transfer_id", fileTransferId);
+            String  senderId            =   payload.optString("sender_id", "");
+            String  clientMessageId     =   payload.optString("client_message_id", "");
+            String  serverMessageId     =   payload.optString("id", "");
+            String  sealedB64           =   payload.optString("sealed_metadata", "");
+            int     sealType            =   payload.optInt("signal_msg_type", 2);
 
-            JSONObject  envelope    =   new JSONObject();
-            envelope.put("type", "file_downloaded");
-            envelope.put("payload", payload);
+            if (sealedB64.isEmpty() || senderId.isEmpty()) {
+                Log.e(Extras.LOG_SOCKET_RECV, "[SECURE_FILE] missing sealed/sender — drop");
+                return;
+            }
 
-            String  jsonString      =   envelope.toString();
+            String localMessageId = !clientMessageId.isEmpty()
+                    ? clientMessageId : serverMessageId;
 
-            Log.e(Extras.LOG_SOCKET_SEND, "══════════════════ SEND file_downloaded ══════════════");
-            Log.e(Extras.LOG_SOCKET_SEND, "FileTransferId : " + fileTransferId);
-            Log.e(Extras.LOG_SOCKET_SEND, "Raw JSON       : " + jsonString);
-            Log.e(Extras.LOG_SOCKET_SEND, "═══════════════════════════════════════════════════════");
+            final com.jippytalk.SecureFileTransfer.SecureFileTransferEngine sftEngine =
+                    com.jippytalk.SecureFileTransfer.SecureFileTransferEngine
+                            .getInstance(context);
 
-            webSocketClient.send(jsonString);
+            final String localId    = localMessageId;
+            final String fSenderId  = senderId;
+            final String fRoomId    = payload.optString("room_id", "");
+            sftEngine.getMetadataSealer().open(sealedB64, sealType, senderId,
+                    new com.jippytalk.SecureFileTransfer.MetadataSealer.OpenCallback() {
+                        @Override
+                        public void onOpened(String metadataJson) {
+                            com.jippytalk.SecureFileTransfer.Metadata.TransferMetadata meta;
+                            try {
+                                meta = com.jippytalk.SecureFileTransfer.Metadata.MetadataCodec
+                                        .fromJson(metadataJson);
+                            } catch (Exception e) {
+                                Log.e(Extras.LOG_SOCKET_RECV,
+                                        "[SECURE_FILE] metadata JSON parse failed: " + e.getMessage());
+                                return;
+                            }
+                            handleOpenedMetadata(meta, localId, fSenderId, fRoomId);
+                        }
+                        @Override
+                        public void onFailed(String error) {
+                            Log.e(Extras.LOG_SOCKET_RECV,
+                                    "[SECURE_FILE] sealer.open failed: " + error);
+                        }
+                    });
 
-            Log.e(Extras.LOG_SOCKET_SEND, "[OK] file_downloaded sent: " + fileTransferId);
-
-        } catch (JSONException e) {
-            Log.e(Extras.LOG_SOCKET_SEND, "[ERROR] Failed to build file_downloaded JSON: " + e.getMessage());
+        } catch (Exception e) {
+            Log.e(Extras.LOG_SOCKET_RECV,
+                    "[SECURE_FILE] handler exception: " + e.getMessage());
         }
     }
+
+    /**
+     * Inserts the chat messages-table row + schedules the SFT download
+     * worker for an opened metadata blob. Extracted so
+     * {@link #handleIncomingSecureFile} stays readable.
+     */
+    private void handleOpenedMetadata(
+            com.jippytalk.SecureFileTransfer.Metadata.TransferMetadata meta,
+            String localId, String fSenderId, String fRoomId) {
+                            try {
+                                String mt = meta.getMimeType();
+                                String contentType =
+                                        mt != null && mt.startsWith("image") ? "image"
+                                        : mt != null && mt.startsWith("video") ? "video"
+                                        : mt != null && mt.startsWith("audio") ? "audio"
+                                        : "document";
+                                java.io.File destDir = com.jippytalk.Messages.Attachment
+                                        .Storage.MediaStorageHelper
+                                        .getInstance(context)
+                                        .getReceivedFolder(contentType);
+                                java.io.File dest = new java.io.File(destDir, meta.getFileName());
+
+                                // Insert a row in the chat messages table so the
+                                // chat UI shows the incoming file. Local path is
+                                // empty until the SFT engine finishes the
+                                // download — the engine's progress listener
+                                // (registered in MessagingActivity) updates it.
+                                if (messagesRepository != null) {
+                                    int chatType =
+                                            "image".equals(contentType) ? MessagesManager.IMAGE_MESSAGE
+                                            : "video".equals(contentType) ? MessagesManager.VIDEO_MESSAGE
+                                            : "audio".equals(contentType) ? MessagesManager.AUDIO_MESSAGE
+                                            : MessagesManager.DOCUMENT_MESSAGE;
+                                    long now = System.currentTimeMillis();
+                                    messagesRepository.insertMediaMessageToLocalStorageFromService(
+                                            localId,
+                                            MessagesManager.MESSAGE_INCOMING,
+                                            fSenderId,
+                                            "",                                       // body — caption rendered separately
+                                            MessagesManager.MESSAGE_DELIVERED_LOCALLY,
+                                            MessagesManager.NO_NEED_TO_PUSH_MESSAGE,
+                                            now, now,
+                                            MessagesManager.DEFAULT_READ_TIMESTAMP,
+                                            MessagesManager.MESSAGE_NOT_STARRED,
+                                            MessagesManager.MESSAGE_NOT_EDITED,
+                                            chatType,
+                                            0, 0,
+                                            MessagesManager.DEFAULT_MSG_TO_MSG_REPLY,
+                                            "",
+                                            com.jippytalk.Managers.ChatManager.UNARCHIVE_CHAT,
+                                            meta.getFileName(),
+                                            contentType,
+                                            "",                                       // content_subtype unknown
+                                            "",                                       // caption empty
+                                            0, 0,
+                                            0,
+                                            meta.getPlaintextSize(),
+                                            "",                                       // s3_key — engine owns it
+                                            "",                                       // s3_bucket — engine owns it
+                                            "",                                       // file_transfer_id
+                                            "",                                       // local_file_path — set on completion
+                                            "",                                       // local_thumbnail_path
+                                            "",                                       // remote_thumbnail_url
+                                            "",                                       // encrypted_s3_url
+                                            "",                                       // encryption_key — engine owns it
+                                            "",                                       // encryption_iv — engine owns it
+                                            fRoomId,
+                                            null);
+                                }
+
+                                com.jippytalk.SecureFileTransfer.SecureFileTransferEngine
+                                        .getInstance(context)
+                                        .startDownload(localId, meta, dest);
+                            } catch (Exception e) {
+                                Log.e(Extras.LOG_SOCKET_RECV,
+                                        "[SECURE_FILE] startDownload failed: " + e.getMessage());
+                            }
+    }
+
 
     /**
      * Sends a delete_message event to hard-delete a message (E2E safe).

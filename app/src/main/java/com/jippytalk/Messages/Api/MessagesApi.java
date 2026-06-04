@@ -323,6 +323,7 @@ public class MessagesApi {
                     page.messages.add(msg);
                 }
             }
+            Log.e("Message Body", " Body: " + page);
             return page;
         } catch (Exception e) {
             Log.e(Extras.LOG_MESSAGE, "Failed to parse messages response: " + e.getMessage());

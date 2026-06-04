@@ -6,13 +6,9 @@
 
     <!-- Login Activity strings -->
     <string name="login_subtitle">Sign in to continue</string>
-    <string name="hint_username">Username</string>
-    <string name="hint_password">Password</string>
     <string name="login">Login</string>
     <string name="login_failed">Login failed. Please check your credentials.</string>
     <string name="login_network_error">Network error. Please try again.</string>
-    <string name="username_required">Username is required</string>
-    <string name="password_required">Password is required</string>
     <string name="hint_select_user">Select user</string>
     <string name="user_required">Please select a user</string>
 
@@ -32,7 +28,6 @@
 
     <!-- Media Message strings -->
     <string name="media_play">Play</string>
-    <string name="contact_shared">Contact shared</string>
     <string name="reply_photo">Photo</string>
     <string name="reply_video">Video</string>
     <string name="reply_audio">Audio</string>
