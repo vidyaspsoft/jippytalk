@@ -325,6 +325,7 @@ public class MediaUploadWorker extends Worker {
             String  localPath       =   readStr(c, MessagesDatabase.LOCAL_FILE_PATH);
             String  encKey          =   readStr(c, MessagesDatabase.ENCRYPTION_KEY);
             String  encIv           =   readStr(c, MessagesDatabase.ENCRYPTION_IV);
+            String  contentHash     =   readStr(c, MessagesDatabase.CONTENT_HASH);
 
             if (localPath == null || localPath.isEmpty()) {
                 Log.e(Extras.LOG_MESSAGE, "rebuildModelFromDb: no local_file_path for " + messageId);
@@ -358,6 +359,7 @@ public class MediaUploadWorker extends Worker {
             m.setLocalFilePath(localFilePath);
             m.setEncryptionKey(encKey);
             m.setEncryptionIv(encIv);
+            m.setContentHash(contentHash);
             return m;
         } catch (Exception e) {
             Log.e(Extras.LOG_MESSAGE, "rebuildModelFromDb failed: " + e.getMessage(), e);

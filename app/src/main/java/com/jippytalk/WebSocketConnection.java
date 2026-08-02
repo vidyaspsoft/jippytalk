@@ -663,6 +663,9 @@ public class WebSocketConnection {
             String  rawCiphertext   =   payload.optString("ciphertext", "");
             String  encryptionKey   =   payload.optString("encryption_key", "");
             String  encryptionIv    =   payload.optString("encryption_iv", "");
+            // v10: SHA-256 (hex) of the original plaintext file, for media integrity
+            // verification after download+decrypt. Empty for text / legacy senders.
+            String  contentHash     =   payload.optString("content_hash", "");
             String  messageType     =   payload.optString("message_type", "text");
             String  createdAt       =   payload.optString("created_at", "");
             String  roomId          =   payload.optString("room_id", "");
@@ -771,6 +774,9 @@ public class WebSocketConnection {
                 }
 
                 final String fSenderId = senderId;
+                if (contentHash != null && !contentHash.isEmpty()) {
+                    com.jippytalk.Common.IntegrityLogger.receiverReceived(messageId, fileName, contentHash);
+                }
                 // v8: insert into dedicated columns. The `message` column gets the
                 // decrypted caption text only, so the chat list shows it directly.
                 messagesRepository.insertMediaMessageToLocalStorageFromService(
@@ -804,6 +810,7 @@ public class WebSocketConnection {
                         decryptedFileUrl,
                         encryptionKey,
                         encryptionIv,
+                        contentHash,                    // v10: plaintext SHA-256 for integrity
                         roomId,                         // v9: server-assigned room id
                         () -> {
                             if (openedChatId != null && openedChatId.equals(fSenderId)
@@ -1225,14 +1232,15 @@ public class WebSocketConnection {
                                 String contentType, String contentSubtype, String caption,
                                 int width, int height, long duration,
                                 String thumbnail, String bucket,
-                                String preGeneratedKey, String preGeneratedIv) {
+                                String preGeneratedKey, String preGeneratedIv,
+                                String contentHash) {
         if (webSocketClient == null || !webSocketClient.isOpen()) {
             Log.e(Extras.LOG_SOCKET_SEND, "[PENDING] WebSocket not open, queueing file send for " + fileName);
             pendingOutboundSends.offer(() -> sendFileMessage(
                     clientMessageId, receiverId, ciphertext, encryptedS3Url, s3Key, fileName,
                     fileSize, contentType, contentSubtype, caption,
                     width, height, duration, thumbnail, bucket,
-                    preGeneratedKey, preGeneratedIv));
+                    preGeneratedKey, preGeneratedIv, contentHash));
             ensureConnected();
             return;
         }
@@ -1309,6 +1317,13 @@ public class WebSocketConnection {
 
             payload.put("encryption_key", b64Key);
             payload.put("encryption_iv", b64Iv);
+            // v10: SHA-256 (hex) of the original plaintext file for integrity
+            // verification on the receiver. Sent as-is (not secret). Empty when
+            // the sender didn't compute it (legacy / retry without a stored hash).
+            payload.put("content_hash", contentHash != null ? contentHash : "");
+            if (contentHash != null && !contentHash.isEmpty()) {
+                com.jippytalk.Common.IntegrityLogger.senderShipped(receiverId, contentHash);
+            }
 
             // Encrypted fields
             payload.put("ciphertext", encCaption);

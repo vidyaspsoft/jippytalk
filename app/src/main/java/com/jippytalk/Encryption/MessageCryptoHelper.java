@@ -15,7 +15,6 @@ import com.jippytalk.Extras;
 
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 
 import javax.crypto.Cipher;
@@ -54,6 +53,11 @@ public class MessageCryptoHelper {
     private static final int        KEY_SIZE_BITS       =   256;
     private static final int        IV_SIZE_BYTES       =   12;
     private static final int        GCM_TAG_BITS        =   128;
+
+    /** How many leading ciphertext bytes to print in the pre-S3 encrypted-payload
+     *  log. A preview (not the whole blob) keeps multi-MB files from flooding
+     *  logcat while still proving the payload is encrypted. Bump if you want more. */
+    private static final int        CIPHERTEXT_LOG_PREVIEW_BYTES    =   256;
 
     // -------------------- Encrypt ---------------------
 
@@ -191,22 +195,50 @@ public class MessageCryptoHelper {
 
         Cipher              cipher      =   Cipher.getInstance(TRANSFORMATION);
         cipher.init(Cipher.ENCRYPT_MODE, keySpec, gcmSpec);
-       // Log.e("Checking", "InputStream :" + in + "\nOutputStream: " + out+ " \nb64Key: "+b64Key+"\nb64Iv: "+b64Iv);
-        String is= new String(in.readAllBytes(), StandardCharsets.UTF_8);
-        Log.e("Checking", "InputStream :" + is + "\nOutputStream: " + out+ " \nb64Key: "+b64Key+"\nb64Iv: "+b64Iv);
-        CipherOutputStream cos = new CipherOutputStream(out, cipher);
+
+        // Tee the ciphertext as it is produced so we can print a preview of the
+        // ENCRYPTED bytes (and the exact on-the-wire size) right before they go
+        // to S3 — without buffering the whole (possibly multi-MB) payload.
+        final java.io.ByteArrayOutputStream   cipherPreview   =   new java.io.ByteArrayOutputStream();
+        final long[]                          cipherSize      =   { 0 };
+        OutputStream teeOut = new OutputStream() {
+            @Override public void write(int b) throws java.io.IOException {
+                out.write(b);
+                cipherSize[0]++;
+                if (cipherPreview.size() < CIPHERTEXT_LOG_PREVIEW_BYTES) cipherPreview.write(b);
+            }
+            @Override public void write(byte[] b, int off, int len) throws java.io.IOException {
+                out.write(b, off, len);
+                cipherSize[0] += len;
+                int room = CIPHERTEXT_LOG_PREVIEW_BYTES - cipherPreview.size();
+                if (room > 0) cipherPreview.write(b, off, Math.min(len, room));
+            }
+        };
+
+        CipherOutputStream cos = new CipherOutputStream(teeOut, cipher);
         try {
             byte[] buf = new byte[8192];
             int n;
             while ((n = in.read(buf)) != -1) {
                 cos.write(buf, 0, n);
             }
-            String is1= new String(in.readAllBytes(), StandardCharsets.UTF_8);
-            Log.e("Checking 2", "InputStream :" + is1 + "\nOutputStream: " + out+ " \nb64Key: "+b64Key+"\nb64Iv: "+b64Iv);
-            cos.flush();
         } finally {
-            try { cos.close(); } catch (Exception ignored) {}
+            // Closing finalises the GCM auth tag (the trailing ciphertext bytes).
+            try { cos.close();
+            } catch (Exception ignored) {
+            }
         }
+
+        // Ciphertext (including the GCM tag) is now fully written to `out` —
+        // i.e. this is exactly the encrypted media that is about to be PUT to S3.
+        // Logged on its own tag (LOG_ENCRYPTED_MEDIA = "EncryptedMedia") so it is
+        // separate from API-call / payload logs. The AES key is NOT logged.
+        // Covers both the file and the thumbnail (both flow through encryptStream).
+        Log.e(Extras.LOG_ENCRYPTED_MEDIA, "════════ ENCRYPTED MEDIA (pre-S3 upload) ════════");
+        Log.e(Extras.LOG_ENCRYPTED_MEDIA, "Encrypted size : " + cipherSize[0] + " bytes (AES-256-GCM)");
+        Log.e(Extras.LOG_ENCRYPTED_MEDIA, "Encrypted bytes (first " + cipherPreview.size() + ", base64):");
+        Log.e(Extras.LOG_ENCRYPTED_MEDIA, Base64.encodeToString(cipherPreview.toByteArray(), Base64.NO_WRAP));
+        Log.e(Extras.LOG_ENCRYPTED_MEDIA, "═════════════════════════════════════════════════");
     }
 
     /**

@@ -17,7 +17,7 @@ public class MessagesDatabase extends SQLiteOpenHelper {
 
     private static volatile MessagesDatabase    messagesDatabase;
     public static final String                  DB_NAME             = "messages.db";
-    public static final int                     DATABASE_VERSION    = 9;
+    public static final int                     DATABASE_VERSION    = 10;
     private SQLiteDatabase                      readableDb;
     private SQLiteDatabase                      writableDb;
     private static final SQLiteDatabaseHook     databaseHook                    =   new SqliteDatabaseHook();
@@ -72,6 +72,10 @@ public class MessagesDatabase extends SQLiteOpenHelper {
     public static final String                  ENCRYPTED_S3_URL                = "encrypted_s3_url";  // 30  S3 file URL (encrypted bytes)
     public static final String                  ENCRYPTION_KEY                  = "encryption_key";  // 31  per-message AES-256 key (Base64)
     public static final String                  ENCRYPTION_IV                   = "encryption_iv";  // 32  per-message AES IV (Base64)
+    // ----- v10: SHA-256 integrity hash of the ORIGINAL plaintext file (hex). -----
+    // Computed by the sender before encryption; verified by the receiver after
+    // decryption. Empty for legacy/text rows or messages sent before v10.
+    public static final String                  CONTENT_HASH                    = "content_hash";  // 33  SHA-256 hex of plaintext file
 
 
     // ------------------  Chat List Table -----------
@@ -173,6 +177,7 @@ public class MessagesDatabase extends SQLiteOpenHelper {
                 + ENCRYPTED_S3_URL      + " TEXT, "
                 + ENCRYPTION_KEY        + " TEXT, "
                 + ENCRYPTION_IV         + " TEXT, "
+                + CONTENT_HASH          + " TEXT DEFAULT '', "
                 + ROOM_ID               + " TEXT DEFAULT ''"
                 + ")";
 
@@ -253,6 +258,19 @@ public class MessagesDatabase extends SQLiteOpenHelper {
                 Log.e(Extras.LOG_MESSAGE, "messages db upgraded to v9 (room_id column added)");
             } catch (Exception e) {
                 Log.e(Extras.LOG_MESSAGE, "failed to add room_id column " + e.getMessage());
+            }
+        }
+
+        // v10: add the content_hash column (SHA-256 hex of the plaintext file)
+        // for end-to-end media integrity verification. Non-destructive — existing
+        // rows get content_hash = '' (empty), which the receiver treats as
+        // "no hash available → skip verification" so old messages keep working.
+        if (oldVersion < 10) {
+            try {
+                db.execSQL("ALTER TABLE " + MESSAGES_TABLE + " ADD COLUMN " + CONTENT_HASH + " TEXT DEFAULT ''");
+                Log.e(Extras.LOG_MESSAGE, "messages db upgraded to v10 (content_hash column added)");
+            } catch (Exception e) {
+                Log.e(Extras.LOG_MESSAGE, "failed to add content_hash column " + e.getMessage());
             }
         }
     }

@@ -788,7 +788,8 @@ public class MyApplication extends Application {
                                 model.getThumbnail(),
                                 bucket != null ? bucket : model.getBucket(),
                                 model.getEncryptionKey(),
-                                model.getEncryptionIv()
+                                model.getEncryptionIv(),
+                                model.getContentHash()
                         );
                     } else {
                         Log.e(Extras.LOG_MESSAGE,

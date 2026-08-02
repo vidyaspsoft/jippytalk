@@ -1074,6 +1074,7 @@ public class MessagingActivity extends OnlineOfflineDetectorActivity implements
                                 fileDownloadUrl,
                                 msg.encryptionKey != null ? msg.encryptionKey : "",
                                 msg.encryptionIv != null ? msg.encryptionIv : "",
+                                msg.contentHash != null ? msg.contentHash : "",  // v10: integrity hash
                                 msg.roomId != null ? msg.roomId : ""   // v9: room_id
                         );
 
@@ -1341,7 +1342,8 @@ public class MessagingActivity extends OnlineOfflineDetectorActivity implements
                                     model.getThumbnail(),
                                     model.getBucket(),
                                     model.getEncryptionKey(),
-                                    model.getEncryptionIv()
+                                    model.getEncryptionIv(),
+                                    model.getContentHash()
                             );
                         }
                     }
@@ -1402,7 +1404,8 @@ public class MessagingActivity extends OnlineOfflineDetectorActivity implements
                 model.getThumbnail(),
                 bucket != null ? bucket : model.getBucket(),
                 model.getEncryptionKey(),
-                model.getEncryptionIv()
+                model.getEncryptionIv(),
+                model.getContentHash()
         );
     }
 
@@ -2100,6 +2103,7 @@ public class MessagingActivity extends OnlineOfflineDetectorActivity implements
                 "",                                                 // encrypted_s3_url
                 attachmentModel.getEncryptionKey(),
                 attachmentModel.getEncryptionIv(),
+                attachmentModel.getContentHash(),                   // v10: integrity hash (filled at upload)
                 roomId != null ? roomId : "",                       // v9: room_id from intent extra
                 () -> messagesViewModel.retrieveAllMessagesOfContact(contactId)
         );
@@ -2371,6 +2375,9 @@ public class MessagingActivity extends OnlineOfflineDetectorActivity implements
             // Empty strings mean the file is plaintext (legacy).
             String encKey           =   row.getEncryptionKey();
             String encIv            =   row.getEncryptionIv();
+            // v10: expected SHA-256 of the plaintext file for integrity check
+            // after download+decrypt. Empty → sender didn't send one → skipped.
+            String contentHash      =   row.getContentHash();
 
             // Backend-provided encrypted_s3_url is preferred. If it's empty (not yet
             // wired on the server), construct a bucket/region fallback URL from the
@@ -2389,7 +2396,7 @@ public class MessagingActivity extends OnlineOfflineDetectorActivity implements
                     + " (" + fileName + ") from " + downloadUrl
                     + " encrypted=" + (encKey != null && !encKey.isEmpty()));
             mediaTransferManager.downloadAttachment(messageId, downloadUrl,
-                    fileName, contentType, fileTransferId, encKey, encIv);
+                    fileName, contentType, fileTransferId, encKey, encIv, contentHash);
         } catch (Exception e) {
             Log.e(Extras.LOG_MESSAGE, "Failed to start attachment download: " + e.getMessage());
         }
@@ -2938,6 +2945,7 @@ public class MessagingActivity extends OnlineOfflineDetectorActivity implements
             if (b64Key != null && !b64Key.isEmpty() && b64Iv != null && !b64Iv.isEmpty()) {
                 encThumbFile = new java.io.File(getCacheDir(),
                         "enc_thumb_" + System.currentTimeMillis() + ".bin");
+                Log.e("Checking", "encryptingFile.......:" );
                 try (java.io.FileInputStream pin = new java.io.FileInputStream(thumbFile);
                      java.io.FileOutputStream cout = new java.io.FileOutputStream(encThumbFile)) {
                     com.jippytalk.Encryption.MessageCryptoHelper.encryptStream(

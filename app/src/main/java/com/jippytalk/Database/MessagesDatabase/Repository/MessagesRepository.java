@@ -231,6 +231,7 @@ public class MessagesRepository {
                                             String localFilePath, String localThumbnailPath,
                                             String remoteThumbnailUrl, String encryptedS3Url,
                                             String encryptionKey, String encryptionIv,
+                                            String contentHash,
                                             String roomId,
                                             Runnable onComplete) {
 
@@ -250,6 +251,7 @@ public class MessagesRepository {
                         localFilePath, localThumbnailPath,
                         remoteThumbnailUrl, encryptedS3Url,
                         encryptionKey, encryptionIv,
+                        contentHash != null ? contentHash : "",
                         roomId != null ? roomId : "");
 
                 if (inserted && onComplete != null) {
@@ -1077,6 +1079,8 @@ public class MessagesRepository {
             String encryptedS3Url = cursor.getString(cursor.getColumnIndex(MessagesDatabase.ENCRYPTED_S3_URL));
             String encryptionKey  = cursor.getString(cursor.getColumnIndex(MessagesDatabase.ENCRYPTION_KEY));
             String encryptionIv   = cursor.getString(cursor.getColumnIndex(MessagesDatabase.ENCRYPTION_IV));
+            int    idxContentHash = cursor.getColumnIndex(MessagesDatabase.CONTENT_HASH);
+            String contentHashVal = idxContentHash >= 0 ? cursor.getString(idxContentHash) : "";
             int    idxRoomId      = cursor.getColumnIndex(MessagesDatabase.ROOM_ID);
             String roomIdVal      = idxRoomId >= 0 ? cursor.getString(idxRoomId) : "";
 
@@ -1103,6 +1107,7 @@ public class MessagesRepository {
             model.setEncryptedS3Url(encryptedS3Url);
             model.setEncryptionKey(encryptionKey);
             model.setEncryptionIv(encryptionIv);
+            model.setContentHash(contentHashVal);
             model.setRoomId(roomIdVal);
 
             // Thumbnail resolution order:
@@ -1166,6 +1171,7 @@ public class MessagesRepository {
             model.setEncryptedS3Url(json.optString("encrypted_s3_url", ""));
             model.setEncryptionKey(json.optString("encryption_key", ""));
             model.setEncryptionIv(json.optString("encryption_iv", ""));
+            model.setContentHash(json.optString("content_hash", ""));
             // Thumbnail resolution order:
             //   1. local_thumbnail_path  → sender's pre-generated PNG, OR receiver's
             //      already-decrypted thumbnail saved by autoFetchEncryptedThumbnails

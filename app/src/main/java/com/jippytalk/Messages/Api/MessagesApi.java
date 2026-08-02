@@ -292,6 +292,7 @@ public class MessagesApi {
                     msg.messageType         =   obj.optString("message_type", "text");
                     msg.encryptionKey       =   obj.optString("encryption_key", "");
                     msg.encryptionIv        =   obj.optString("encryption_iv", "");
+                    msg.contentHash         =   obj.optString("content_hash", "");
                     msg.delivered           =   obj.optBoolean("delivered", false);
                     msg.readAt              =   obj.optString("read_at", "");
                     msg.createdAt           =   obj.optString("created_at", "");
@@ -385,6 +386,7 @@ public class MessagesApi {
         public String   messageType;
         public String   encryptionKey;
         public String   encryptionIv;
+        public String   contentHash;
         public boolean  delivered;
         public String   readAt;
         public String   createdAt;

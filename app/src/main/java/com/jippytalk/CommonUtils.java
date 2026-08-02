@@ -8,6 +8,7 @@ package com.jippytalk;
 import android.util.Log;
 import android.util.Patterns;
 
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -49,6 +50,45 @@ public class CommonUtils {
         }
         catch (NoSuchAlgorithmException e) {
             Log.e(Extras.LOG_MESSAGE, "SHA-256 algorithm not available " + e.getMessage());
+            return "";
+        }
+    }
+
+    /**
+     * Streams an InputStream through SHA-256 and returns the lowercase hex digest.
+     * Used for end-to-end media integrity: the sender hashes the ORIGINAL plaintext
+     * file before encryption; the receiver hashes the decrypted bytes and compares.
+     *
+     * <p>Reads the stream fully but does NOT close it — the caller owns the stream
+     * (use try-with-resources at the call site). Returns "" on any failure so the
+     * caller can degrade gracefully (treat empty as "no hash → skip verification").
+     *
+     * @param in plaintext byte stream
+     * @return hex-encoded SHA-256, or empty string on error / null input
+     */
+    public static String sha256OfStream(InputStream in) {
+        if (in == null) {
+            return "";
+        }
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] buffer = new byte[8192];
+            int n;
+            while ((n = in.read(buffer)) != -1) {
+                digest.update(buffer, 0, n);
+            }
+            byte[] hashBytes = digest.digest();
+            StringBuilder hexString = new StringBuilder(hashBytes.length * 2);
+            for (byte b : hashBytes) {
+                String hex = Integer.toHexString(0xff & b);
+                if (hex.length() == 1) {
+                    hexString.append('0');
+                }
+                hexString.append(hex);
+            }
+            return hexString.toString();
+        } catch (Exception e) {
+            Log.e(Extras.LOG_MESSAGE, "sha256OfStream failed: " + e.getMessage());
             return "";
         }
     }

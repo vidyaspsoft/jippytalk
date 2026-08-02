@@ -319,6 +319,7 @@ public class MessageModal {
     private String  encryptedS3Url          =   "";
     private String  encryptionKey           =   "";
     private String  encryptionIv            =   "";
+    private String  contentHash             =   "";
     private String  roomId                  =   "";
 
     public String getRoomId() {
@@ -383,5 +384,13 @@ public class MessageModal {
 
     public void setEncryptionIv(String encryptionIv) {
         this.encryptionIv = encryptionIv != null ? encryptionIv : "";
+    }
+
+    public String getContentHash() {
+        return contentHash != null ? contentHash : "";
+    }
+
+    public void setContentHash(String contentHash) {
+        this.contentHash = contentHash != null ? contentHash : "";
     }
 }

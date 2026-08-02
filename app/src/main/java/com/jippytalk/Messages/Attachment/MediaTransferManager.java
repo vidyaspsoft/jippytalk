@@ -309,7 +309,7 @@ public class MediaTransferManager {
      */
     public void downloadAttachment(String messageId, String downloadUrl, String fileName,
                                    String contentType, String fileTransferId,
-                                   String b64Key, String b64Iv) {
+                                   String b64Key, String b64Iv, String contentHash) {
 
         Log.e(Extras.LOG_MESSAGE, "downloadAttachment ENTRY for " + messageId
                 + " fileName=" + fileName + " contentType=" + contentType);
@@ -318,7 +318,7 @@ public class MediaTransferManager {
         // it after a network-off failure (otherwise the user taps retry and
         // we have nothing to re-execute).
         pendingDownloads.put(messageId, new DownloadMetadata(downloadUrl, fileName, contentType,
-                fileTransferId, b64Key, b64Iv));
+                fileTransferId, b64Key, b64Iv, contentHash));
 
         // Pre-flight network check — fail fast with a clear retry icon
         // instead of letting HttpURLConnection block for 60s of socket
@@ -357,6 +357,7 @@ public class MediaTransferManager {
 
         Log.e(Extras.LOG_MESSAGE, "downloadAttachment handing off to S3DownloadHelper for " + messageId);
         s3DownloadHelper.downloadFile(messageId, downloadUrl, fileName, targetDir, b64Key, b64Iv,
+                contentHash,
                 new S3DownloadHelper.DownloadCallback() {
             @Override
             public void onProgress(String msgId, int percentage) {
@@ -463,7 +464,7 @@ public class MediaTransferManager {
         if (metadata != null) {
             downloadAttachment(messageId, metadata.downloadUrl, metadata.fileName,
                     metadata.contentType, metadata.fileTransferId,
-                    metadata.encryptionKey, metadata.encryptionIv);
+                    metadata.encryptionKey, metadata.encryptionIv, metadata.contentHash);
         } else {
             Log.e(Extras.LOG_MESSAGE, "Cannot retry download — no pending metadata for: " + messageId);
         }
@@ -584,15 +585,18 @@ public class MediaTransferManager {
         final String    fileTransferId;
         final String    encryptionKey;
         final String    encryptionIv;
+        final String    contentHash;
 
         DownloadMetadata(String downloadUrl, String fileName, String contentType,
-                         String fileTransferId, String encryptionKey, String encryptionIv) {
+                         String fileTransferId, String encryptionKey, String encryptionIv,
+                         String contentHash) {
             this.downloadUrl        =   downloadUrl;
             this.fileName           =   fileName;
             this.contentType        =   contentType;
             this.fileTransferId     =   fileTransferId;
             this.encryptionKey      =   encryptionKey != null ? encryptionKey : "";
             this.encryptionIv       =   encryptionIv != null ? encryptionIv : "";
+            this.contentHash        =   contentHash != null ? contentHash : "";
         }
     }
 

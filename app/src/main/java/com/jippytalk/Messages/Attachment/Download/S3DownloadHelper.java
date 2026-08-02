@@ -89,6 +89,7 @@ public class S3DownloadHelper {
      */
     public void downloadFile(String messageId, String downloadUrl, String fileName,
                              File targetDirectory, String b64Key, String b64Iv,
+                             String contentHash,
                              DownloadCallback callback) {
         Log.e(Extras.LOG_MESSAGE, "S3DownloadHelper.downloadFile ENTRY for " + messageId
                 + " hasKey=" + (b64Key != null && !b64Key.isEmpty())
@@ -104,7 +105,7 @@ public class S3DownloadHelper {
         }
 
         DownloadTask    downloadTask    =   new DownloadTask(messageId, downloadUrl, fileName,
-                targetDirectory, b64Key, b64Iv, callback);
+                targetDirectory, b64Key, b64Iv, contentHash, callback);
         activeTasks.put(messageId, downloadTask);
 
         Log.e(Extras.LOG_MESSAGE, "S3DownloadHelper submitting executeDownload to executor for " + messageId);
@@ -163,6 +164,7 @@ public class S3DownloadHelper {
         OutputStream        outputStream    =   null;
         boolean             needsDecrypt    =   task.getEncryptionKey() != null && !task.getEncryptionKey().isEmpty()
                                                 && task.getEncryptionIv() != null && !task.getEncryptionIv().isEmpty();
+        boolean             hasIntegrity    =   task.getContentHash() != null && !task.getContentHash().isEmpty();
         // When decrypting, write ciphertext to a cache temp file first, then
         // decrypt-stream into the final destination once download finishes.
         File                finalFile       =   new File(task.getTargetDirectory(), task.getFileName());
@@ -262,6 +264,9 @@ public class S3DownloadHelper {
             }
             Log.e(Extras.LOG_MESSAGE, "executeDownload read-loop EXIT totalRead=" + totalRead
                     + " for " + messageId);
+            if (hasIntegrity) {
+                com.jippytalk.Common.IntegrityLogger.receiverDownloaded(messageId, totalRead);
+            }
 
             outputStream.flush();
             try { outputStream.close(); } catch (Exception ignored) {}
@@ -311,7 +316,32 @@ public class S3DownloadHelper {
                 Log.e(Extras.LOG_MESSAGE, "Decrypt DONE for " + messageId
                         + " plaintext=" + finalFile.length() + " bytes elapsed="
                         + (System.currentTimeMillis() - decStart) + " ms");
+                if (hasIntegrity) {
+                    com.jippytalk.Common.IntegrityLogger.receiverDecrypted(messageId, finalFile.length());
+                }
                 if (writeTarget.exists()) writeTarget.delete();
+            }
+
+            // v10: end-to-end integrity check. If the sender shipped a SHA-256 of
+            // the ORIGINAL plaintext, verify the reconstructed file matches it.
+            // Empty expected hash → sender didn't compute one (legacy / in-flight
+            // message) → skip verification so those downloads keep working.
+            String expectedHash = task.getContentHash();
+            if (expectedHash != null && !expectedHash.isEmpty() && finalFile.exists()) {
+                String actualHash;
+                try (InputStream vin = new java.io.FileInputStream(finalFile)) {
+                    actualHash = com.jippytalk.CommonUtils.sha256OfStream(vin);
+                }
+                if (!expectedHash.equalsIgnoreCase(actualHash)) {
+                    com.jippytalk.Common.IntegrityLogger.verifyMismatch(messageId, expectedHash, actualHash);
+                    if (finalFile.exists()) finalFile.delete();
+                    postFailure(task, "Integrity check failed — file may be corrupted. Please retry.");
+                    return;
+                }
+                com.jippytalk.Common.IntegrityLogger.verifyMatch(messageId, expectedHash, actualHash);
+            } else {
+                com.jippytalk.Common.IntegrityLogger.skipped(messageId,
+                        "no expected hash on this message (legacy / sent before integrity rollout)");
             }
 
             // Always post final 100%
@@ -369,6 +399,7 @@ public class S3DownloadHelper {
         private final File                  targetDirectory;
         private final String                encryptionKey;
         private final String                encryptionIv;
+        private final String                contentHash;
         private final DownloadCallback      callback;
         private final AtomicBoolean         cancelFlag;
         private Future<?>                   future;
@@ -380,13 +411,14 @@ public class S3DownloadHelper {
 
         public DownloadTask(String messageId, String downloadUrl, String fileName,
                             File targetDirectory, String encryptionKey, String encryptionIv,
-                            DownloadCallback callback) {
+                            String contentHash, DownloadCallback callback) {
             this.messageId          =   messageId;
             this.downloadUrl        =   downloadUrl;
             this.fileName           =   fileName;
             this.targetDirectory    =   targetDirectory;
             this.encryptionKey      =   encryptionKey;
             this.encryptionIv       =   encryptionIv;
+            this.contentHash        =   contentHash != null ? contentHash : "";
             this.callback           =   callback;
             this.cancelFlag         =   new AtomicBoolean(false);
         }
@@ -397,6 +429,7 @@ public class S3DownloadHelper {
         public File getTargetDirectory()       { return targetDirectory; }
         public String getEncryptionKey()       { return encryptionKey; }
         public String getEncryptionIv()        { return encryptionIv; }
+        public String getContentHash()         { return contentHash != null ? contentHash : ""; }
         public DownloadCallback getCallback()  { return callback; }
         public AtomicBoolean getCancelFlag()   { return cancelFlag; }
         public boolean isCancelled()           { return cancelFlag.get(); }

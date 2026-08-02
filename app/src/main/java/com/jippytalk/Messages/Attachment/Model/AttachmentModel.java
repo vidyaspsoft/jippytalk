@@ -35,6 +35,10 @@ public class AttachmentModel {
     // key+iv (delivered via WS payload) to decrypt all of them.
     private String      encryptionKey   =   "";
     private String      encryptionIv    =   "";
+    // SHA-256 (hex) of the ORIGINAL plaintext file, computed before encryption.
+    // Travels alongside encryptionKey/Iv so the receiver can verify the decrypted
+    // file's integrity. Empty when unavailable (legacy / hashing skipped).
+    private String      contentHash     =   "";
 
     // ---- Constructor ----
 
@@ -164,6 +168,14 @@ public class AttachmentModel {
 
     public void setEncryptionIv(String encryptionIv) {
         this.encryptionIv       =   encryptionIv != null ? encryptionIv : "";
+    }
+
+    public String getContentHash() {
+        return contentHash != null ? contentHash : "";
+    }
+
+    public void setContentHash(String contentHash) {
+        this.contentHash        =   contentHash != null ? contentHash : "";
     }
 
     // ---- toString ----

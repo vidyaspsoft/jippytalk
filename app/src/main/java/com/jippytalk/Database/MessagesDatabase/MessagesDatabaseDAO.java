@@ -227,6 +227,7 @@ public class MessagesDatabaseDAO {
                                           String localFilePath, String localThumbnailPath,
                                           String remoteThumbnailUrl, String encryptedS3Url,
                                           String encryptionKey, String encryptionIv,
+                                          String contentHash,
                                           String roomId) {
         boolean isSuccess = false;
         try  {
@@ -269,6 +270,7 @@ public class MessagesDatabaseDAO {
                 values.put(MessagesDatabase.ENCRYPTED_S3_URL,     encryptedS3Url      != null ? encryptedS3Url      : "");
                 values.put(MessagesDatabase.ENCRYPTION_KEY,       encryptionKey       != null ? encryptionKey       : "");
                 values.put(MessagesDatabase.ENCRYPTION_IV,        encryptionIv        != null ? encryptionIv        : "");
+                values.put(MessagesDatabase.CONTENT_HASH,         contentHash         != null ? contentHash         : "");
                 values.put(MessagesDatabase.ROOM_ID,              roomId              != null ? roomId              : "");
 
                 long result = sqLiteDatabase.insertWithOnConflict(

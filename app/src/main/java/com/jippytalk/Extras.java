@@ -8,6 +8,8 @@ public class Extras {
     public static final String LOG_SOCKET_SEND                          = "JippyTalkSocketSend";
     public static final String LOG_SOCKET_RECV                          = "JippyTalkSocketRecv";
     public static final String LOG_API                                  = "JippyTalkAPI";
+    public static final String LOG_ENCRYPTED_MEDIA                       = "EncryptedMedia";
+    public static final String LOG_INTEGRITY                             = "JippyTalkIntegrity";
 
     // Intent extras
     public static final String CHAT_ID                                  = "chatId";

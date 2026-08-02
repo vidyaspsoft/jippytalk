@@ -188,6 +188,20 @@ public class S3UploadHelper {
             Uri    uploadUri;
             long   uploadSize;
             if (b64Key != null && !b64Key.isEmpty() && b64Iv != null && !b64Iv.isEmpty()) {
+                // v10: SHA-256 of the ORIGINAL plaintext for end-to-end integrity.
+                // Computed on this upload thread, per attempt (so retries recompute),
+                // and set on the model so the post-upload WS send ships it to the
+                // receiver. Best-effort — on failure the hash stays empty and the
+                // receiver simply skips verification.
+                try (InputStream hin = contentResolver.openInputStream(fileUri)) {
+                    String plaintextHash = com.jippytalk.CommonUtils.sha256OfStream(hin);
+                    task.getAttachmentModel().setContentHash(plaintextHash);
+                    com.jippytalk.Common.IntegrityLogger.senderHashed(fileName, fileSize, plaintextHash);
+                } catch (Exception hashErr) {
+                    Log.e(Extras.LOG_MESSAGE, "Content hash failed (non-fatal) for "
+                            + messageId + ": " + hashErr.getMessage());
+                }
+
                 encryptedTempFile = new java.io.File(context.getCacheDir(),
                         "enc_up_" + messageId + "_" + System.currentTimeMillis() + ".bin");
                 try (InputStream pin = contentResolver.openInputStream(fileUri);
@@ -201,7 +215,9 @@ public class S3UploadHelper {
                             pin, fout, b64Key, b64Iv);
                   //  Log.e("Checking", "PIN :" + pin + "fout: " + fout + " b64Key: "+b64Key+"b64Iv: "+b64Iv);
                 }
+                Log.e("Uploading Uri", "encryptedTempFile: " + encryptedTempFile);
                 uploadUri  = Uri.fromFile(encryptedTempFile);
+                Log.e("Uploading Uri", "Uploading URI " + uploadUri );
                 uploadSize = encryptedTempFile.length();
               //  Log.e(Extras.LOG_MESSAGE, "Encrypted file for upload: " + fileName + " plaintext=" + fileSize + " ciphertext=" + uploadSize);
 
